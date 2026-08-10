@@ -1,0 +1,644 @@
+--[[
+Full-screen puzzle UI. Two widgets: PuzzleScreen (the grid itself) and
+StoryScreen (shown once a puzzle is solved, with a "Next puzzle" action).
+
+Deliberately plain: system fonts, default button chrome, no custom icons or
+decoration -- KOReader's own default look, nothing added on top of it.
+]]
+
+local Blitbuffer = require("ffi/blitbuffer")
+local Button = require("ui/widget/button")
+local ConfirmBox = require("ui/widget/confirmbox")
+local Device = require("device")
+local Font = require("ui/font")
+local FrameContainer = require("ui/widget/container/framecontainer")
+local Geom = require("ui/geometry")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local HorizontalSpan = require("ui/widget/horizontalspan")
+local InfoMessage = require("ui/widget/infomessage")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local LineWidget = require("ui/widget/linewidget")
+local OverlapGroup = require("ui/widget/overlapgroup")
+local ScrollTextWidget = require("ui/widget/scrolltextwidget")
+local Size = require("ui/size")
+local TextWidget = require("ui/widget/textwidget")
+local TitleBar = require("ui/widget/titlebar")
+local UIManager = require("ui/uimanager")
+local VerticalGroup = require("ui/widget/verticalgroup")
+local VerticalSpan = require("ui/widget/verticalspan")
+local _ = require("gettext")
+
+local Screen = Device.screen
+
+local engine = require("engine")
+local puzzles = require("puzzles")
+
+local openPuzzle -- forward declaration; defined near the bottom of this file
+
+-- Both PuzzleScreen and StoryScreen force landscape while shown (the grid
+-- needs width more than height, and the story text gets a wider line length
+-- for it too) and restore whatever rotation was active right before them
+-- once they close. Storing the saved mode per-instance rather than in one
+-- shared slot means each widget is fully self-contained -- correct even
+-- across an abnormal close that skips a screen's own onClose() handler --
+-- and a hand-off from one to the other (goToStory, Next puzzle, Reset) never
+-- produces a visible flip: closing one and showing the next both merely mark
+-- things dirty (see UIManager:setDirty's own docs), so the transient
+-- portrait moment in between is never actually painted to the screen.
+local function forceLandscapeFor(widget)
+  widget._prev_rotation_mode = nil
+  if not Device:isAlwaysPortrait() and Screen:getScreenOrientation() == "portrait" then
+    widget._prev_rotation_mode = Screen:getRotationMode()
+    Screen:setRotationMode(Screen.DEVICE_ROTATED_CLOCKWISE)
+  end
+end
+
+local function restoreRotationFor(widget)
+  if widget._prev_rotation_mode then
+    Screen:setRotationMode(widget._prev_rotation_mode)
+    widget._prev_rotation_mode = nil
+  end
+end
+
+local PuzzleScreen = InputContainer:extend{
+  name = "dailyspell_puzzle",
+  covers_fullscreen = true, -- hint for UIManager:_repaint()
+  puzzle_id = nil,
+  progress = nil,
+  preloaded_state = nil,
+  preloaded_data = nil,
+  on_return = nil, -- optional: called once this screen (or wherever it leads) is closed
+}
+
+local StoryScreen = InputContainer:extend{
+  name = "dailyspell_story",
+  covers_fullscreen = true, -- hint for UIManager:_repaint()
+  puzzle_id = nil,
+  puzzle_data = nil,
+  progress = nil,
+  full_reveal = false,
+  on_return = nil, -- optional: called once this screen is closed
+}
+
+-- ---------------------------------------------------------------------
+-- PuzzleScreen
+-- ---------------------------------------------------------------------
+
+-- puzzle_id/progress are required; preloaded_state/preloaded_data let a
+-- caller that already loaded the game (see M.openPuzzle below) hand it over
+-- instead of loading it a second time here.
+function PuzzleScreen:init()
+  self.key_events.Close = { { Device.input.group.Back } }
+  forceLandscapeFor(self)
+
+  self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+
+  if self.preloaded_state then
+    self.state, self.puzzle_data = self.preloaded_state, self.preloaded_data
+  else
+    self.state, self.puzzle_data = self.progress:load_game(self.puzzle_id)
+  end
+
+  self:render()
+end
+
+function PuzzleScreen:titleText()
+  local p = self.puzzle_data
+  if p.chapter_title then
+    return _("Ch. ") .. p.chapter_num .. ": " .. p.chapter_title .. "   (" .. p.date .. ")"
+  end
+  return p.date
+end
+
+local function square_label(sq)
+  return sq.value or ""
+end
+
+-- Fixed vertical space taken by everything around the bank+grid (title bar,
+-- the spans on either side of them, the action row, the frame's own
+-- padding) -- i.e. everything tileSize() must leave height for so the bank
+-- and grid themselves never need to scroll.
+function PuzzleScreen:chromeHeight()
+  local titlebar_h = TitleBar:new{
+    width = Screen:getWidth(),
+    title = self:titleText(),
+    with_bottom_line = true,
+    close_callback = function() end,
+    show_parent = self,
+  }:getHeight()
+  local action_row_h = self:buildActionRow():getSize().h
+  return 2 * Size.padding.default -- the FrameContainer's own top+bottom padding
+    + titlebar_h
+    + Size.padding.default -- span before the bank
+    + Size.padding.large * 2 -- span before the grid, span before the action row
+    + action_row_h
+end
+
+-- Bank and grid must both fit on screen without scrolling, at whatever size
+-- lets their tiles be as large (and thus as easy to tap) as possible: shrink
+-- to fit the tighter of the two dimensions, never grow past what's needed to
+-- fill the other one.
+function PuzzleScreen:tileSize()
+  local grid = self.state.puzzle
+  local cols = self.puzzle_data.columns
+  local rows = engine.num_rows(grid)
+
+  -- The bank's tallest column is fixed for the whole session (letters only
+  -- ever get marked used, the column's own letter count never changes), so
+  -- sizing against it keeps tile_size stable across a play session instead
+  -- of jumping around as letters get placed.
+  local max_bank_rows = 1 -- at least the sizing-anchor row (see buildBankWidget)
+  for c = 1, engine.num_cols(grid) do
+    if #grid.letters[c] > max_bank_rows then max_bank_rows = #grid.letters[c] end
+  end
+
+  -- Width: `cols` tiles, plus a wrap-arrow margin (~0.4 tile) on each side.
+  local avail_w = Screen:getWidth() - Size.margin.default * 2
+  local tile_w = math.floor(avail_w / (cols + 0.8))
+
+  -- Height: the bank's tallest column, stacked above every grid row.
+  local avail_h = Screen:getHeight() - self:chromeHeight()
+  local tile_h = math.floor(avail_h / (max_bank_rows + rows))
+
+  local tile_size = math.min(tile_w, tile_h)
+  local min_size = Screen:scaleBySize(16)
+  local max_size = Screen:scaleBySize(44)
+  if tile_size < min_size then tile_size = min_size end
+  if tile_size > max_size then tile_size = max_size end
+  return tile_size
+end
+
+function PuzzleScreen:buildSquareWidget(sq, tile_size)
+  if sq.is_blank then
+    -- Plain filled rectangle -- a childless FrameContainer would crash
+    -- (its getSize() unconditionally calls self[1]:getSize()).
+    return LineWidget:new{
+      dimen = Geom:new{ w = tile_size, h = tile_size },
+      background = Blitbuffer.COLOR_GRAY_9,
+    }
+  end
+
+  local sel = self.state.selection
+  local selected = sel and sel.type == "square" and sel.id == sq.id
+  local bg
+  if selected then
+    bg = Blitbuffer.COLOR_GRAY_D
+  elseif sq.is_locked then
+    bg = Blitbuffer.COLOR_GRAY_E
+  end
+
+  return Button:new{
+    text = square_label(sq),
+    width = tile_size,
+    height = tile_size,
+    margin = Size.margin.tiny,
+    -- Selection is shown via background color only, never bordersize: Button
+    -- pre-compensates its *width* for border+margin+padding so the total
+    -- comes out exactly right, but it does NOT do the same for height, so a
+    -- changing bordersize made selected tiles grow taller than their
+    -- neighbors and visibly shift every row below them.
+    bordersize = Size.border.thin,
+    padding = 0,
+    background = bg,
+    text_font_size = math.max(10, math.floor(tile_size * 0.45)),
+    callback = function() self:onSquareTap(sq.id) end,
+  }
+end
+
+function PuzzleScreen:buildLetterWidget(letter, tile_size)
+  local sel = self.state.selection
+  local selected = sel and sel.type == "letter" and sel.id == letter.id
+  return Button:new{
+    text = letter.value,
+    width = tile_size,
+    height = tile_size,
+    margin = Size.margin.tiny,
+    bordersize = Size.border.thin,
+    padding = 0,
+    background = selected and Blitbuffer.COLOR_GRAY_D or nil,
+    text_font_size = math.max(10, math.floor(tile_size * 0.45)),
+    callback = function() self:onLetterTap(letter.id) end,
+  }
+end
+
+-- Fixed-width, otherwise-invisible slot showing `text` (a wrap arrow, or ""),
+-- used on both sides of every row (grid *and* bank) so a row that happens to
+-- have an arrow doesn't shift its own letter columns out of alignment with
+-- every other row -- the arrow floats in a shared margin instead of sharing
+-- space with a letter tile.
+function PuzzleScreen:buildMarginSlot(text, margin_w, tile_size)
+  return OverlapGroup:new{
+    dimen = Geom:new{ w = margin_w, h = tile_size },
+    TextWidget:new{
+      text = text,
+      face = Font:getFace("cfont", math.max(10, math.floor(tile_size * 0.5))),
+      fgcolor = Blitbuffer.COLOR_GRAY,
+      overlap_align = "center",
+    },
+  }
+end
+
+function PuzzleScreen:marginWidth(tile_size)
+  return math.max(Screen:scaleBySize(10), math.floor(tile_size * 0.4))
+end
+
+function PuzzleScreen:buildGridWidget(tile_size)
+  local grid = self.state.puzzle
+  local margin_w = self:marginWidth(tile_size)
+  local rows_group = VerticalGroup:new{ align = "left" }
+  for _, row in ipairs(grid.answer) do
+    local hgroup = HorizontalGroup:new{}
+    local first_sq, last_sq = row[1], row[#row]
+    local left_arrow = first_sq and not first_sq.is_blank and first_sq.wrap_direction == "left"
+    local right_arrow = last_sq and not last_sq.is_blank and last_sq.wrap_direction == "right"
+    table.insert(hgroup, self:buildMarginSlot(left_arrow and "<" or "", margin_w, tile_size))
+    for _, sq in ipairs(row) do
+      table.insert(hgroup, self:buildSquareWidget(sq, tile_size))
+    end
+    table.insert(hgroup, self:buildMarginSlot(right_arrow and ">" or "", margin_w, tile_size))
+    table.insert(rows_group, hgroup)
+  end
+  return rows_group
+end
+
+function PuzzleScreen:buildBankWidget(tile_size)
+  local grid = self.state.puzzle
+  local margin_w = self:marginWidth(tile_size)
+  local hgroup = HorizontalGroup:new{ align = "top" }
+  -- Matches the grid rows' left-margin slot so bank and grid columns line up.
+  table.insert(hgroup, self:buildMarginSlot("", margin_w, tile_size))
+  for c = 1, engine.num_cols(grid) do
+    local vgroup = VerticalGroup:new{ align = "left" }
+    -- Sizing anchor: a column with zero (or fewer) unused letters must still
+    -- claim a full tile_size-wide slot, or it collapses and every column
+    -- after it drifts out of alignment with the grid above.
+    table.insert(vgroup, HorizontalSpan:new{ width = tile_size })
+    for _, letter in ipairs(grid.letters[c]) do
+      if not letter.used then
+        table.insert(vgroup, self:buildLetterWidget(letter, tile_size))
+      end
+    end
+    table.insert(hgroup, vgroup)
+  end
+  table.insert(hgroup, self:buildMarginSlot("", margin_w, tile_size))
+  return hgroup
+end
+
+function PuzzleScreen:buildActionRow()
+  local hint_text = self.hint_pick_mode and _("Pick a square or letter…") or _("Hints")
+  return HorizontalGroup:new{
+    Button:new{ text = _("Shuffle"), callback = function() self:onShufflePressed() end },
+    HorizontalSpan:new{ width = Size.span.horizontal_default },
+    Button:new{ text = _("Drop singles"), callback = function() self:onDropSinglesPressed() end },
+    HorizontalSpan:new{ width = Size.span.horizontal_default },
+    Button:new{ text = _("Reset"), callback = function() self:onResetPressed() end },
+    HorizontalSpan:new{ width = Size.span.horizontal_default },
+    Button:new{ text = hint_text, callback = function() self:onHintsPressed() end },
+  }
+end
+
+function PuzzleScreen:buildHintsRow()
+  return HorizontalGroup:new{
+    Button:new{ text = _("Reveal a letter"), callback = function() self:onHintRevealPressed() end },
+    HorizontalSpan:new{ width = Size.span.horizontal_default },
+    Button:new{ text = _("Validate letters"), callback = function() self:onValidatePressed() end },
+    HorizontalSpan:new{ width = Size.span.horizontal_default },
+    Button:new{ text = _("Reveal full solution"), callback = function() self:onRevealSolutionPressed() end },
+  }
+end
+
+function PuzzleScreen:render()
+  local tile_size = self:tileSize()
+
+  local titlebar = TitleBar:new{
+    width = Screen:getWidth(),
+    title = self:titleText(),
+    with_bottom_line = true,
+    close_callback = function() self:onClose() end,
+    show_parent = self,
+  }
+
+  local content = VerticalGroup:new{
+    align = "left",
+    titlebar,
+    VerticalSpan:new{ width = Size.padding.default },
+    self:buildBankWidget(tile_size),
+    VerticalSpan:new{ width = Size.padding.large },
+    self:buildGridWidget(tile_size),
+    VerticalSpan:new{ width = Size.padding.large },
+    self:buildActionRow(),
+  }
+
+  if self.hints_open then
+    table.insert(content, VerticalSpan:new{ width = Size.padding.default })
+    table.insert(content, self:buildHintsRow())
+  end
+
+  if self.state.hints_used and self.state.hints_used > 0 then
+    table.insert(content, VerticalSpan:new{ width = Size.padding.default })
+    table.insert(content, TextWidget:new{
+      text = self.state.hints_used == 1 and _("1 hint used") or (self.state.hints_used .. _(" hints used")),
+      face = Font:getFace("xx_smallinfofont"),
+    })
+  end
+
+  self[1] = FrameContainer:new{
+    width = Screen:getWidth(),
+    height = Screen:getHeight(),
+    background = Blitbuffer.COLOR_WHITE,
+    bordersize = 0,
+    padding = Size.padding.default,
+    content,
+  }
+
+  UIManager:setDirty(self, self._force_full and "full" or "ui")
+  self._force_full = false
+end
+
+function PuzzleScreen:flash(text)
+  UIManager:show(InfoMessage:new{ text = text, timeout = 2 })
+end
+
+function PuzzleScreen:saveProgress()
+  self.progress:save_game(self.puzzle_id, self.state)
+end
+
+function PuzzleScreen:afterAction()
+  engine.update_status(self.state)
+  self:saveProgress()
+  if self.state.state == "solved" then
+    self:goToStory()
+    return
+  end
+  self:render()
+end
+
+function PuzzleScreen:onSquareTap(square_id)
+  if self.hint_pick_mode then
+    self.hint_pick_mode = false
+    if not engine.action_hint_square(self.state, square_id) then
+      self:flash(_("Nothing to reveal there."))
+    end
+  else
+    engine.on_square_tap(self.state, square_id)
+  end
+  self:afterAction()
+end
+
+function PuzzleScreen:onLetterTap(letter_id)
+  if self.hint_pick_mode then
+    self.hint_pick_mode = false
+    if not engine.action_hint_letter(self.state, letter_id) then
+      self:flash(_("Nothing to reveal there."))
+    end
+  else
+    engine.on_letter_tap(self.state, letter_id)
+  end
+  self:afterAction()
+end
+
+function PuzzleScreen:onShufflePressed()
+  engine.action_shuffle(self.state)
+  self:afterAction()
+end
+
+function PuzzleScreen:onDropSinglesPressed()
+  local changed = engine.action_drop_single_letters(self.state)
+  if not changed then
+    self:flash(_("No obvious single-letter placements right now."))
+  end
+  self:afterAction()
+end
+
+function PuzzleScreen:onResetPressed()
+  local mode = engine.reset_mode(self.state.puzzle)
+  if mode == "none" then
+    self:flash(_("Nothing to reset."))
+    return
+  end
+  local text = mode == "all"
+    and _("Reset all locked hint letters and start over?")
+    or _("Clear all letters? (Letters from hints will not be cleared.)")
+  UIManager:show(ConfirmBox:new{
+    text = text,
+    ok_text = _("Reset puzzle"),
+    ok_callback = function()
+      engine.action_reset(self.state, mode)
+      self.hints_open = false
+      self:afterAction()
+    end,
+  })
+end
+
+function PuzzleScreen:onHintsPressed()
+  if self.hint_pick_mode then
+    self.hint_pick_mode = false
+  else
+    self.hints_open = not self.hints_open
+  end
+  self:render()
+end
+
+function PuzzleScreen:onHintRevealPressed()
+  self.hint_pick_mode = true
+  self.hints_open = false
+  self:render()
+end
+
+function PuzzleScreen:onValidatePressed()
+  engine.action_validate(self.state)
+  self.hints_open = false
+  self:afterAction()
+end
+
+function PuzzleScreen:onRevealSolutionPressed()
+  UIManager:show(ConfirmBox:new{
+    text = _("Reveal the full solution? You can still reset afterwards to try again."),
+    ok_text = _("Reveal"),
+    ok_callback = function()
+      engine.action_reveal_solution(self.state)
+      self.hints_open = false
+      self:afterAction()
+    end,
+  })
+end
+
+function PuzzleScreen:goToStory()
+  self:saveProgress()
+  UIManager:close(self)
+  UIManager:show(StoryScreen:new{
+    puzzle_id = self.puzzle_id,
+    puzzle_data = self.puzzle_data,
+    progress = self.progress,
+    full_reveal = self.state.full_reveal,
+    on_return = self.on_return,
+  })
+end
+
+function PuzzleScreen:onClose()
+  self:saveProgress()
+  UIManager:close(self)
+  if self.on_return then self.on_return() end
+  return true
+end
+
+function PuzzleScreen:onCloseWidget()
+  restoreRotationFor(self)
+  UIManager:setDirty(nil, "full")
+end
+
+-- ---------------------------------------------------------------------
+-- StoryScreen
+-- ---------------------------------------------------------------------
+
+function StoryScreen:init()
+  self.key_events.Close = { { Device.input.group.Back } }
+  forceLandscapeFor(self)
+
+  self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+
+  local p = self.puzzle_data
+  local title = p.chapter_title
+    and (_("Solved! Ch. ") .. p.chapter_num .. ": " .. p.chapter_title)
+    or _("Solved!")
+
+  local body_parts = {}
+  if p.text then table.insert(body_parts, p.text) end
+  if p.note_headline then
+    table.insert(body_parts, "\n\n— " .. p.note_headline .. " —\n" .. (p.note_article or ""))
+  end
+  if self.full_reveal then
+    table.insert(body_parts, "\n\n(" .. _("solved via full reveal") .. ")")
+  end
+
+  local titlebar = TitleBar:new{
+    width = Screen:getWidth(),
+    title = title,
+    with_bottom_line = true,
+    close_callback = function() self:onClose() end,
+    show_parent = self,
+  }
+
+  local titlebar_h = Screen:scaleBySize(60)
+  local button_row_h = Screen:scaleBySize(60)
+  local text_h = Screen:getHeight() - titlebar_h - button_row_h - Size.padding.default * 6
+  if text_h < Screen:scaleBySize(100) then text_h = Screen:scaleBySize(100) end
+
+  local scroll_text = ScrollTextWidget:new{
+    text = table.concat(body_parts, "\n"),
+    face = Font:getFace("cfont", 20),
+    width = Screen:getWidth() - Size.padding.default * 2,
+    height = text_h,
+  }
+
+  local next_data = puzzles.next(self.puzzle_id)
+  local button_row = HorizontalGroup:new{}
+  if next_data then
+    table.insert(button_row, Button:new{
+      text = _("Next puzzle"),
+      callback = function() self:onNextPuzzle(next_data) end,
+    })
+    table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
+  else
+    table.insert(button_row, TextWidget:new{
+      text = _("That's the last puzzle in Volume 1!"),
+      face = Font:getFace("smallinfofont"),
+    })
+    table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
+  end
+  table.insert(button_row, Button:new{
+    text = _("Reset"),
+    callback = function() self:onResetPressed() end,
+  })
+  table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
+  table.insert(button_row, Button:new{ text = _("Close"), callback = function() self:onClose() end })
+
+  local content = VerticalGroup:new{
+    align = "left",
+    titlebar,
+    VerticalSpan:new{ width = Size.padding.default },
+    scroll_text,
+    VerticalSpan:new{ width = Size.padding.default },
+    button_row,
+  }
+
+  self[1] = FrameContainer:new{
+    width = Screen:getWidth(),
+    height = Screen:getHeight(),
+    background = Blitbuffer.COLOR_WHITE,
+    bordersize = 0,
+    padding = Size.padding.default,
+    content,
+  }
+
+  UIManager:setDirty(self, "full")
+end
+
+function StoryScreen:onNextPuzzle(next_data)
+  UIManager:close(self)
+  openPuzzle(next_data.id, self.progress, self.on_return)
+end
+
+-- Clears this puzzle's saved session and reopens it fresh, so the user can
+-- play it again from scratch.
+function StoryScreen:onResetPressed()
+  UIManager:show(ConfirmBox:new{
+    text = _("Reset this puzzle and start over? Your solved progress on it will be lost."),
+    ok_text = _("Reset puzzle"),
+    ok_callback = function()
+      self.progress:clear_game(self.puzzle_id)
+      UIManager:close(self)
+      openPuzzle(self.puzzle_id, self.progress, self.on_return)
+    end,
+  })
+end
+
+function StoryScreen:onClose()
+  UIManager:close(self)
+  if self.on_return then self.on_return() end
+  return true
+end
+
+function StoryScreen:onCloseWidget()
+  restoreRotationFor(self)
+  UIManager:setDirty(nil, "full")
+end
+
+-- The one entry point for "open puzzle X": decides up front whether that
+-- means a live grid or its story (already solved), and only then shows
+-- something -- a screen must never make that call about itself mid-`init()`,
+-- since at that point it hasn't been added to UIManager's window stack yet
+-- and closing/replacing "itself" is a no-op that leaves a blank, dead screen
+-- on top of whatever really got shown.
+-- on_return is optional: a callback fired once the user navigates back out
+-- of this puzzle (whether straight from here, or after solving it and then
+-- closing the story screen, or resetting and closing that). It does NOT
+-- fire when the user taps "Next puzzle" -- that's a hand-off, not a return,
+-- and it gets forwarded to the puzzle that follows.
+function openPuzzle(puzzle_id, progress, on_return)
+  local state, data = progress:load_game(puzzle_id)
+  progress:set_current_puzzle_id(puzzle_id)
+  if state.state == "solved" then
+    UIManager:show(StoryScreen:new{
+      puzzle_id = puzzle_id,
+      puzzle_data = data,
+      progress = progress,
+      full_reveal = state.full_reveal,
+      on_return = on_return,
+    })
+  else
+    UIManager:show(PuzzleScreen:new{
+      puzzle_id = puzzle_id,
+      progress = progress,
+      preloaded_state = state,
+      preloaded_data = data,
+      on_return = on_return,
+    })
+  end
+end
+
+return {
+  PuzzleScreen = PuzzleScreen,
+  StoryScreen = StoryScreen,
+  openPuzzle = openPuzzle,
+}
