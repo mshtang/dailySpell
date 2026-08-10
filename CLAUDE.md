@@ -1,0 +1,279 @@
+# Daily Spell — project context for AI sessions
+
+This file is project-level context (committed to the repo, not tied to any
+one machine or Claude session). See `README.md` for the human-facing
+description of what this project is.
+
+## The two-repo setup — read this first
+
+This repo (`dailySpell/`) holds the plugin itself, under
+`dailyspell.koplugin/`. It has no automated tests of its own.
+
+The UI layer is tested against a **separate, sibling checkout** of the real
+KOReader source at `/home/<username>/other_repos/koreader/` (not part of this repo,
+not committed here, has its own independent git state). That checkout has:
+
+- A working emulator build (`./kodev` wrapper).
+- `plugins/dailyspell.koplugin` **symlinked** to this repo's
+  `dailyspell.koplugin/`, so the real emulator (`./kodev run`) genuinely
+  loads and runs this plugin.
+- The regression suite at `spec/unit/dailyspell_spec.lua`, which requires
+  this plugin's Lua modules directly from their real path via
+  `package.path`.
+
+Run the full suite with:
+
+```
+cd /home/<username>/other_repos/koreader && ./kodev test front dailyspell
+```
+
+As of the latest work in this file, **27/27 tests pass**.
+
+Why a whole separate KOReader checkout exists: `engine.lua` (pure game
+logic) is unit-testable standalone, but the UI layer (`gamescreen.lua`,
+`puzzlelist.lua`, `main.lua`) can only be meaningfully verified against
+KOReader's actual widget/paint/gesture-dispatch code — a hand-rolled mock
+would not have caught several of the real bugs found this way (see History
+below). Prefer extending `dailyspell_spec.lua` over writing new mocks.
+
+## File structure
+
+- `puzzledata.lua` — all 140 Volume 1 puzzles (auto-generated/reverse-engineered
+  from the-daily-spell.com's client JS bundles; do not hand-edit).
+- `engine.lua` — pure game logic (grid construction, tap/shuffle/hint/reset
+  actions, solve detection). No KOReader dependencies; unit-testable standalone.
+- `puzzles.lua` — thin lookup/sequencing wrapper over `puzzledata.lua`
+  (`by_id`, `by_index`, `next`, `prev`, `first`, `last`, `count`).
+- `progress.lua` — save/resume bookkeeping against any `LuaSettings`-shaped
+  store (`load_game`, `save_game`, `clear_game`, `is_solved`, `hints_used`,
+  current-puzzle tracking). KOReader-independent, testable with a plain fake.
+- `gamescreen.lua` — `PuzzleScreen` (the live grid), `StoryScreen` (the
+  finished/solved view with Next/Reset/Close), and `openPuzzle()` (the one
+  entry point that decides which of the two to show).
+- `puzzlelist.lua` — `PuzzleListScreen`, the plugin's entry screen: all 140
+  puzzles in a KOReader `Menu` widget, with a "Solved" marker per row.
+- `main.lua` / `_meta.lua` — KOReader plugin registration (menu item +
+  dispatcher action, both open the puzzle list).
+
+## History
+
+### Session 1 — MVP build + bug-fixing
+
+Built the MVP: puzzle data, engine, and a plain (system-font,
+default-chrome) UI replicating the web version's mechanics — tap-place,
+shuffle, drop-singles, reset, 3 hint types, pause/resume, next-puzzle-on-solve.
+
+Real bugs found via the KOReader test harness (not caught by any earlier
+hand-rolled mock) and fixed, each now a regression test in
+`dailyspell_spec.lua`:
+
+- A childless `FrameContainer` crash on blank grid squares (fixed with `LineWidget`).
+- Bank/grid ordering, zero-letter-column collapse, and default `VerticalGroup`
+  centering (fixed with reordering, a sizing anchor, explicit `align="left"`).
+- Wrap arrows merging into letter tiles instead of floating in the margin
+  (fixed with a dedicated `OverlapGroup` margin slot).
+- Row jitter on selection from toggling `Button` `bordersize` — a real
+  `Button` compensates *width* for border/margin but not *height* (fixed by
+  using background color only for selection).
+- A severe UI freeze: a screen redirecting to another screen from inside its
+  own `init()`, before KOReader had added it to the window stack, left a
+  blank dead widget on top absorbing all input. Fixed by centralizing that
+  decision in `openPuzzle()`, called *before* anything is shown. This was
+  confirmed fixed on the user's real device/emulator.
+
+Status at end of session 1: 16/16 tests passing, freeze fix confirmed by the user.
+
+### Session 2 — puzzle list, forced landscape, real-device verification, git init
+
+**Feature: puzzle-picker list as the entry screen.** Added `puzzlelist.lua`
+(`PuzzleListScreen`, built on KOReader's `ui/widget/menu` `Menu` — chosen
+over a hand-rolled list for free paging/title-bar/tap-handling across 140
+rows). Tapping a row calls `gamescreen.openPuzzle()` *on top of* the list
+(the list is never closed), so closing the puzzle/story screen naturally
+reveals the list again.
+
+To keep the list's "Solved" markers accurate after play, `openPuzzle()`
+gained a third `on_return` callback parameter, threaded through
+`PuzzleScreen`/`StoryScreen`:
+- Fires from `onClose()` (the real "user backed out" path).
+- Is *forwarded but never fired* through hand-offs (`goToStory`,
+  `onNextPuzzle`, the reset-then-reopen path) — those replace one screen
+  with another, they don't return control anywhere.
+
+`StoryScreen` (the finished/solved view) gained a **Reset** button
+(same `ConfirmBox` pattern as `PuzzleScreen`'s own reset) that clears the
+saved session and reopens the puzzle fresh. `main.lua`'s `openGame()` now
+always shows the list instead of jumping straight to the last-played puzzle.
+
+**Feature: forced-landscape playing screen.** Both `PuzzleScreen` and
+`StoryScreen` now force landscape orientation while shown, and restore
+whatever rotation was active before once they close (`forceLandscapeFor()`
+/ `restoreRotationFor()` in `gamescreen.lua`, using
+`Screen:setRotationMode()`/`getRotationMode()`/`getScreenOrientation()`,
+guarded by `Device:isAlwaysPortrait()`; precedent copied from
+`frontend/ui/screensaver.lua` + `screensaverwidget.lua`'s own
+save/force/restore pattern). The list itself is never rotated — it follows
+whatever orientation the device/reader is already in.
+
+**Important design lesson (don't re-derive this):** the first attempt used
+a *shared* module-level "landscape lock" so that only the *first* screen in
+a solve→story→next-puzzle chain would lock/unlock rotation, to avoid a
+visible flip at each hand-off. This was reverted — it was needlessly
+fragile (stale shared state could leak across an abnormal close, or across
+tests, since nothing but a screen's own close path ever cleared it). It
+turned out unnecessary: `UIManager:show()`/`close()` only call `setDirty()`
+— per that method's own doc comment, `setDirty` "doesn't actually 'do'
+anything visible on its own" — actual painting is deferred to the next
+`_repaint()`. So a hand-off's close-then-show (always synchronous) never
+paints the transient in-between state. **Each screen can independently
+force-on-open/restore-on-close, storing the saved mode as a per-instance
+field, with zero visible flicker during handoffs.** Prefer this simpler
+pattern over trying to explicitly track "is this a hand-off or a real
+exit" if similar orientation/state-lifecycle work comes up again.
+
+**`tileSize()` reworked to be height-aware, not just width-aware.** Added
+`chromeHeight()` (measures the *real* title bar + action row + fixed
+paddings via throwaway widget construction, not a guess) and sized bank/grid
+tiles against `min(width-constrained size, height-constrained size)`, so
+the bank and grid always fit on one screen without scrolling, using each
+bank column's *total* letter count (not the shrinking "still unused" count)
+so tile size stays stable through a play session instead of growing as
+letters get placed.
+
+Checked empirically across all 140 puzzles: columns go up to 23, but
+rows/bank-height never exceed 5 — so width is *always* the binding
+constraint at every screen aspect ratio tested so far (the emulator's
+800×600 landscape, and the user's real device's 1680×1264). The
+height-based path is a correctness safety net, not something the current
+puzzle archive actually exercises.
+
+**Real-device verification (calculated, not yet hands-on-device).** The
+user's actual hardware is a Kindle Paperwhite 2024, landscape resolution
+1680×1264 @ 300ppi. Verified by mocking `Screen:getWidth()/getHeight()` to
+those exact values in a throwaway spec and running the real `tileSize()`/
+`chromeHeight()`/content-height code across all 140 puzzles: worst-case
+tile size 70px (puzzle `2025-11-12`), zero content overflow on any puzzle,
+width always the binding constraint. This was a one-off diagnostic, not
+committed as a permanent test.
+
+Also learned (useful if asked to help with manual/visual testing again):
+the KOReader emulator's SDL window does **not** auto-resize when the app
+internally rotates — `setRotationMode` is a pure in-memory blitbuffer
+operation, no window resize call. `./kodev run` supports
+`--simulate=<device>` presets (`kindle-paperwhite` = 1072×1448@300,
+`kobo-clara`, `kobo-forma`, etc.) and `-W`/`-H`/`-D` for exact custom
+dimensions, but none of that changes how the window visually reshapes on
+rotation — only real hardware will show that correctly.
+
+**Testing gotchas hit and fixed along the way** (useful precedent for
+future test-writing in this suite):
+- `UIManager:close(widget)` fires the framework `onCloseWidget()` hook
+  regardless of how a widget is closed, but an app-level `onClose()` method
+  (the Back-key/close-button handler) is a *different*, narrower hook —
+  don't assume a bare `UIManager:close()` exercises app-level close logic
+  like `on_return`.
+- Calling a `ConfirmBox`'s `ok_callback` field directly bypasses its own
+  self-dismissal; use `real_tap_on()` on the actual button (the established
+  pattern in this suite) if the dialog needs to actually leave the stack.
+- A widget's buttons don't have `.dimen` (needed by `real_tap_on`) until
+  after a real `UIManager:_repaint()` following whatever showed them.
+- `before_each` resets both `UIManager._window_stack` *and*
+  `Device.screen`'s rotation mode to a known baseline — several tests
+  (old and new) construct a screen via `:new{}` without ever closing it
+  (e.g. to leave a `ConfirmBox` open), and since `:new{}` runs `init()`
+  immediately, that already-existing pattern was silently leaking
+  forced-landscape rotation state across tests before this reset existed.
+
+**Git repo initialized this session.** Previously this directory had no
+`.git`. `git init` was run; local (not global) `user.name`/`user.email` set
+to `mshtang <32868278+mshtang@users.noreply.github.com>` per explicit user
+request — no global git config was touched (none existed beforehand
+either). `.claude/settings.local.json` (a personal Claude Code permission
+allowlist, no secrets) is excluded via `.gitignore`. Default branch is
+`master` (not renamed; wasn't asked to).
+
+### Session 3 — debug mode (disable forced landscape for desktop inspection)
+
+**Feature: a debug toggle that skips forced landscape.** The user develops
+on a Linux desktop where the emulator window can't be physically rotated, so
+`forceLandscapeFor()` (session 2) makes the play/story screens awkward to
+visually inspect there. Added a `debug_mode` module-level flag in
+`gamescreen.lua` (`set_debug_mode(enabled)` / `is_debug_mode()`) that
+`forceLandscapeFor()` checks first and no-ops on if true.
+
+**How it's surfaced — deliberately not a visible menu entry.** Since this
+is a developer-only inspection aid ("not for daily use"), it's reached via
+`hold_callback` (long-press) on the existing top-level "Daily Spell" main
+menu item in `main.lua`, leaving the normal tap-to-open-game path completely
+unchanged. Long-press opens a `ConfirmBox` reporting the current state and
+offering to flip it ("Turn on"/"Turn off"), confirmed via `real_tap_on()` in
+tests. This mirrors an existing KOReader-wide convention (e.g.
+`SSH.koplugin`, `autoturn.koplugin`, `filemanagermenu.lua`) of using
+`hold_callback` on a menu row for a secondary/advanced action distinct from
+its tap action; `TouchMenu:onMenuHold()` dispatches `item.hold_callback`
+generically for any main-menu item, so no plugin-specific menu plumbing was
+needed.
+
+**Deliberately not persisted to disk.** Considered storing it in the
+plugin's existing `LuaSettings` store alongside `progress.lua`'s data, but
+rejected that: it would silently survive a KOReader restart, so a forgotten
+debug session could leave forced-landscape broken for real play indefinitely
+without being obviously the cause. It's a plain in-memory flag instead —
+always defaults off on every launch, flip it on again each time it's needed.
+The tradeoff (matching the "not for daily use" framing) is worth it here;
+this is the wrong call for anything actually meant to persist.
+
+Regression tests added to `dailyspell_spec.lua` (`describe("debug mode
+...")`): debug mode leaves both `PuzzleScreen` and `StoryScreen` in whatever
+orientation the device already had, and `main.lua`'s `hold_callback`
+actually flips `gamescreen`'s flag via a real tap on the `ConfirmBox`
+button. Also added a `screens.set_debug_mode(false)` reset to `before_each`
+— `gamescreen` is `require`d once for the whole spec file, so without this,
+any test enabling debug mode would leak it into every test after it (same
+category of hazard as the pre-existing rotation-mode reset there).
+
+### Session 4 — pause on solve before the story screen
+
+**Bug fixed: solving used to skip straight past the completed grid.**
+`PuzzleScreen:afterAction()` used to call `goToStory()` (close self, show
+`StoryScreen`) the instant `engine.update_status()` reported
+`state.state == "solved"` — with no distinction between tapping the last
+correct letter yourself and tapping "Reveal full solution". Either way, the
+user never actually got to see their own fully-filled grid; it was replaced
+by the story text before they could look at it.
+
+**Fix:** `afterAction()` no longer auto-navigates on solve. It just
+re-renders the same `PuzzleScreen`, now showing the completed grid.
+`buildActionRow()` checks `self.state.state == "solved"` and, if so, swaps
+out the whole Shuffle/Drop singles/Reset/Hints row for a single
+**"View story"** button; `goToStory()` only fires once the user taps it.
+This applies identically to both solve paths (self-solved and full-reveal),
+so there's no special-casing between them. `afterAction()` also force-closes
+`hints_open`/`hint_pick_mode` on solve so the hints row can't linger under
+the new button.
+
+Reopening a puzzle that was saved as solved (via the list, or via
+`openPuzzle()` generally) still goes straight to `StoryScreen` as before —
+this pause is only for the moment right after solving, in the same session;
+it's not persisted as its own state.
+
+Updated every `dailyspell_spec.lua` assertion that previously expected
+`ps:afterAction()` to immediately produce a `StoryScreen` on the stack —
+each now finds and taps the real "View story" button first (`real_tap_on`),
+matching the actual new user path. No tests were added or removed, all
+27/27 still pass.
+
+### Current status
+
+- Puzzle list, Reset-from-story, forced-landscape, debug-mode, and the
+  pause-on-solve "View story" step are all implemented and covered by the
+  automated suite (27/27 passing), plus the real-device-resolution
+  calculation above.
+- **Not yet confirmed hands-on a real device by the user** for the list,
+  landscape, or pause-on-solve features specifically (the earlier freeze fix
+  *was* confirmed hands-on; these newer features have only been verified via
+  the test harness and the resolution calculation). If the user reports back
+  from real-device testing, treat that the same way session 1's bugs were
+  handled: reproduce the exact reported symptom as a new assertion in
+  `dailyspell_spec.lua`, confirm it fails, fix, confirm it passes.
+- No known open bugs.

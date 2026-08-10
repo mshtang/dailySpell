@@ -35,6 +35,21 @@ local puzzles = require("puzzles")
 
 local openPuzzle -- forward declaration; defined near the bottom of this file
 
+-- Debug escape hatch (see main.lua's hold_callback on the main menu entry):
+-- when on, forceLandscapeFor() below is a no-op, so the play/story screens
+-- render in whatever orientation the device is already in. Meant for
+-- inspecting this UI on a Linux desktop emulator, where the window can't be
+-- physically rotated -- not for normal play.
+local debug_mode = false
+
+local function set_debug_mode(enabled)
+  debug_mode = enabled
+end
+
+local function is_debug_mode()
+  return debug_mode
+end
+
 -- Both PuzzleScreen and StoryScreen force landscape while shown (the grid
 -- needs width more than height, and the story text gets a wider line length
 -- for it too) and restore whatever rotation was active right before them
@@ -47,7 +62,7 @@ local openPuzzle -- forward declaration; defined near the bottom of this file
 -- portrait moment in between is never actually painted to the screen.
 local function forceLandscapeFor(widget)
   widget._prev_rotation_mode = nil
-  if not Device:isAlwaysPortrait() and Screen:getScreenOrientation() == "portrait" then
+  if not debug_mode and not Device:isAlwaysPortrait() and Screen:getScreenOrientation() == "portrait" then
     widget._prev_rotation_mode = Screen:getRotationMode()
     Screen:setRotationMode(Screen.DEVICE_ROTATED_CLOCKWISE)
   end
@@ -284,7 +299,17 @@ function PuzzleScreen:buildBankWidget(tile_size)
   return hgroup
 end
 
+-- Once solved (by self or by full reveal), the action row becomes a single
+-- "View story" button: the fully-filled grid stays on screen so the user
+-- actually gets to see it, rather than being whisked straight to the story
+-- text the instant the last square is right.
 function PuzzleScreen:buildActionRow()
+  if self.state.state == "solved" then
+    return HorizontalGroup:new{
+      Button:new{ text = _("View story"), callback = function() self:goToStory() end },
+    }
+  end
+
   local hint_text = self.hint_pick_mode and _("Pick a square or letter…") or _("Hints")
   return HorizontalGroup:new{
     Button:new{ text = _("Shuffle"), callback = function() self:onShufflePressed() end },
@@ -363,12 +388,16 @@ function PuzzleScreen:saveProgress()
   self.progress:save_game(self.puzzle_id, self.state)
 end
 
+-- Solving never auto-navigates: it just re-renders this same screen showing
+-- the completed grid, with buildActionRow() above swapping in a "View story"
+-- button in place of Shuffle/Drop singles/Reset/Hints. goToStory() only
+-- fires once the user actually taps that.
 function PuzzleScreen:afterAction()
   engine.update_status(self.state)
   self:saveProgress()
   if self.state.state == "solved" then
-    self:goToStory()
-    return
+    self.hints_open = false
+    self.hint_pick_mode = false
   end
   self:render()
 end
@@ -641,4 +670,6 @@ return {
   PuzzleScreen = PuzzleScreen,
   StoryScreen = StoryScreen,
   openPuzzle = openPuzzle,
+  set_debug_mode = set_debug_mode,
+  is_debug_mode = is_debug_mode,
 }
