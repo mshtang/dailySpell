@@ -26,6 +26,7 @@ local TitleBar = require("ui/widget/titlebar")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
+local Widget = require("ui/widget/widget")
 local _ = require("gettext")
 
 local Screen = Device.screen
@@ -34,6 +35,13 @@ local engine = require("engine")
 local puzzles = require("puzzles")
 
 local openPuzzle -- forward declaration; defined near the bottom of this file
+
+-- Extra breathing room between the grid and the action-button row (kept
+-- larger than the other inter-section spans so the buttons read as clearly
+-- separate from the puzzle itself). chromeHeight() below must stay in sync
+-- with this -- it's part of the height budget tileSize() fits the bank and
+-- grid into.
+local ACTION_ROW_GAP = Size.padding.large * 2
 
 -- Debug escape hatch (see main.lua's hold_callback on the main menu entry):
 -- when on, forceLandscapeFor() below is a no-op, so the play/story screens
@@ -145,7 +153,8 @@ function PuzzleScreen:chromeHeight()
   return 2 * Size.padding.default -- the FrameContainer's own top+bottom padding
     + titlebar_h
     + Size.padding.default -- span before the bank
-    + Size.padding.large * 2 -- span before the grid, span before the action row
+    + Size.padding.large -- span before the grid
+    + ACTION_ROW_GAP -- span before the action row
     + action_row_h
 end
 
@@ -276,20 +285,33 @@ function PuzzleScreen:buildGridWidget(tile_size)
   return rows_group
 end
 
+-- Invisible placeholder for a used bank letter: keeps its column exactly as
+-- tall as its *total* letter count for the whole session (instead of
+-- shrinking as letters get used), so columns never drift out of vertical
+-- sync with each other and the grid below never shifts position mid-play.
+function PuzzleScreen:buildUsedLetterSlot(tile_size)
+  return Widget:new{ dimen = Geom:new{ w = tile_size, h = tile_size } }
+end
+
 function PuzzleScreen:buildBankWidget(tile_size)
   local grid = self.state.puzzle
   local margin_w = self:marginWidth(tile_size)
-  local hgroup = HorizontalGroup:new{ align = "top" }
+  -- Bottom-aligned: columns hang from the row nearest the grid, so a column
+  -- with fewer letters than the tallest one leaves its gap up near the
+  -- title bar instead of down near the grid.
+  local hgroup = HorizontalGroup:new{ align = "bottom" }
   -- Matches the grid rows' left-margin slot so bank and grid columns line up.
   table.insert(hgroup, self:buildMarginSlot("", margin_w, tile_size))
   for c = 1, engine.num_cols(grid) do
     local vgroup = VerticalGroup:new{ align = "left" }
-    -- Sizing anchor: a column with zero (or fewer) unused letters must still
-    -- claim a full tile_size-wide slot, or it collapses and every column
-    -- after it drifts out of alignment with the grid above.
+    -- Sizing anchor: a column with zero letters (ever) must still claim a
+    -- full tile_size-wide slot, or it collapses and every column after it
+    -- drifts out of alignment with the grid above.
     table.insert(vgroup, HorizontalSpan:new{ width = tile_size })
     for _, letter in ipairs(grid.letters[c]) do
-      if not letter.used then
+      if letter.used then
+        table.insert(vgroup, self:buildUsedLetterSlot(tile_size))
+      else
         table.insert(vgroup, self:buildLetterWidget(letter, tile_size))
       end
     end
@@ -306,29 +328,29 @@ end
 function PuzzleScreen:buildActionRow()
   if self.state.state == "solved" then
     return HorizontalGroup:new{
-      Button:new{ text = _("View story"), callback = function() self:goToStory() end },
+      Button:new{ text = _("View story"), padding_h = Size.padding.large, callback = function() self:goToStory() end },
     }
   end
 
   local hint_text = self.hint_pick_mode and _("Pick a square or letter…") or _("Hints")
   return HorizontalGroup:new{
-    Button:new{ text = _("Shuffle"), callback = function() self:onShufflePressed() end },
+    Button:new{ text = _("Shuffle"), padding_h = Size.padding.large, callback = function() self:onShufflePressed() end },
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Drop singles"), callback = function() self:onDropSinglesPressed() end },
+    Button:new{ text = _("Drop singles"), padding_h = Size.padding.large, callback = function() self:onDropSinglesPressed() end },
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Reset"), callback = function() self:onResetPressed() end },
+    Button:new{ text = _("Reset"), padding_h = Size.padding.large, callback = function() self:onResetPressed() end },
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = hint_text, callback = function() self:onHintsPressed() end },
+    Button:new{ text = hint_text, padding_h = Size.padding.large, callback = function() self:onHintsPressed() end },
   }
 end
 
 function PuzzleScreen:buildHintsRow()
   return HorizontalGroup:new{
-    Button:new{ text = _("Reveal a letter"), callback = function() self:onHintRevealPressed() end },
+    Button:new{ text = _("Reveal a letter"), padding_h = Size.padding.large, callback = function() self:onHintRevealPressed() end },
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Validate letters"), callback = function() self:onValidatePressed() end },
+    Button:new{ text = _("Validate letters"), padding_h = Size.padding.large, callback = function() self:onValidatePressed() end },
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Reveal full solution"), callback = function() self:onRevealSolutionPressed() end },
+    Button:new{ text = _("Reveal full solution"), padding_h = Size.padding.large, callback = function() self:onRevealSolutionPressed() end },
   }
 end
 
@@ -350,7 +372,7 @@ function PuzzleScreen:render()
     self:buildBankWidget(tile_size),
     VerticalSpan:new{ width = Size.padding.large },
     self:buildGridWidget(tile_size),
-    VerticalSpan:new{ width = Size.padding.large },
+    VerticalSpan:new{ width = ACTION_ROW_GAP },
     self:buildActionRow(),
   }
 
@@ -565,6 +587,7 @@ function StoryScreen:init()
   if next_data then
     table.insert(button_row, Button:new{
       text = _("Next puzzle"),
+      padding_h = Size.padding.large,
       callback = function() self:onNextPuzzle(next_data) end,
     })
     table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
@@ -577,10 +600,11 @@ function StoryScreen:init()
   end
   table.insert(button_row, Button:new{
     text = _("Reset"),
+    padding_h = Size.padding.large,
     callback = function() self:onResetPressed() end,
   })
   table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
-  table.insert(button_row, Button:new{ text = _("Close"), callback = function() self:onClose() end })
+  table.insert(button_row, Button:new{ text = _("Close"), padding_h = Size.padding.large, callback = function() self:onClose() end })
 
   local content = VerticalGroup:new{
     align = "left",
