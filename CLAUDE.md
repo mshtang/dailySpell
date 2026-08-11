@@ -27,7 +27,7 @@ Run the full suite with:
 cd /home/<username>/other_repos/koreader && ./kodev test front dailyspell
 ```
 
-As of the latest work in this file, **27/27 tests pass**.
+As of the latest work in this file, **30/30 tests pass**.
 
 Why a whole separate KOReader checkout exists: `engine.lua` (pure game
 logic) is unit-testable standalone, but the UI layer (`gamescreen.lua`,
@@ -263,16 +263,92 @@ each now finds and taps the real "View story" button first (`real_tap_on`),
 matching the actual new user path. No tests were added or removed, all
 27/27 still pass.
 
+### Session 5 — dictionary lookup (manual dialog in the grid, hold-word in the story)
+
+**Feature: reuse KOReader's own dictionary popup, not a hand-rolled one.**
+The user wanted to look up a word while playing, without leaving the
+plugin. Investigated whether `ReaderDictionary` (`apps/reader/modules/
+readerdictionary.lua`) — the module behind dictionary lookup while reading
+— can run with no document at all. Confirmed yes: `FileManager` already
+does exactly this (`filemanager.lua`'s own
+`ReaderDictionary:new{ ui = self }`, no `.document`), and every
+`self.ui.X` access across `readerdictionary.lua`/`ui/widget/
+dictquicklookup.lua` is nil-guarded *except* `ReaderDictionary:init()`'s
+unconditional `self.ui.menu:registerToMainMenu(self)` — so a docless caller
+only needs a `ui` stub shaped `{ menu = { registerToMainMenu = function()
+end } }`. `gamescreen.lua` now has a lazy module-level singleton
+(`getDictionary()`) built exactly this way, shared by both screens.
+
+**What the user actually wanted, after two rounds of clarification.**
+First pass: press-and-hold a specific grid tile to look up *that* word
+(using `engine.word_squares()`, already available for exactly this). The
+user rejected this — they wanted the same *quick gesture* used while
+reading (which opens a type-a-word dialog, not a word-under-finger lookup)
+reused on the puzzle screen. Investigated whether a plugin screen (not
+`ReaderUI`/`FileManager`) can receive gesture-manager-configured gestures:
+no — that binding now lives in `gestures.koplugin` (a plugin, refactored
+out of `readergesture.lua` around 2020), instantiated per-`ReaderUI`/
+`FileManager` instance via each's own plugin-loading loop; a bare
+`InputContainer` screen gets no `Gestures` instance of its own, so it
+can't inherit the user's personal reading-gesture binding without
+reimplementing that plugin's settings lookup. Reusing the *same
+manual-lookup dialog* (`ReaderDictionary:onShowDictionaryLookup()`,
+readerdictionary.lua:1153 — the type-a-word-then-search flow, confirmed to
+have no other reader-specific dependencies) from our *own* fixed
+touch-zone gesture on `PuzzleScreen` was still fully feasible
+(`registerTouchZones` is a generic `InputContainer` method, not
+reader-specific), but asking the user to pick a gesture (two-finger-tap
+vs. double-tap vs. skip it) surfaced their actual preference: **skip the
+gesture, use a button.** `PuzzleScreen:buildActionRow()` now has a
+"Dictionary" button (in both the normal and solved/"View story" rows)
+calling `onShowDictionaryLookup()` directly.
+
+**Story screen: hold a word, exactly as first planned — but the first
+implementation would have silently done nothing.** Initial version wired
+`ScrollTextWidget`'s hold gesture to `TextBoxWidget:onHoldWord` (a
+single-event position→word resolver). Caught before shipping by noticing
+koreader's own `textboxwidget_spec.lua` has this exact call **commented
+out**, with the note "not implemented when use_xtext=true" — and
+`use_xtext` (`textboxwidget.lua`'s own `G_reader_settings:
+nilOrTrue("use_xtext")`) defaults **on**. **Lesson: a function existing
+and being unit-tested are different claims — check whether the test for
+it is still live, not just whether the function is still defined.**
+Switched to the pair textboxwidget.lua's own source comment names as the
+intended replacement ("Gestures should be declared in widget using us,
+e.g. dictquicklookup.lua"): `onHoldStartText`(`ges="hold"`) +
+`onHoldReleaseText`(`ges="hold_release"`) — still actively tested
+upstream, unlike `onHoldWord`. A plain hold with no real drag between
+start and release resolves to the single word held. Verified this
+actually works in this environment (not just in theory) with a real test:
+constructs a `StoryScreen` with controlled body text, calls both handlers
+at the same synthetic position, and asserts the resolved word is exactly
+`"HELLO"`.
+
+**Testing: stubbed at the `ReaderDictionary` boundary, not the UI.**
+`dailyspell_spec.lua` has a new `describe("dictionary lookup", ...)` block
+(3 tests) using busted's `stub(ReaderDictionary, "methodName")` /
+`:revert()` (same pattern already used for `Device:isKobo()` etc.
+elsewhere in the koreader suite) — this avoids depending on real `sdcv`/
+StarDict dictionary files being present in the test environment, while
+still exercising every line of *our* code (button wiring, gesture wiring,
+word resolution, punctuation trimming) through the real widget tree. No
+existing test needed changing. 30/30 tests passing.
+
 ### Current status
 
-- Puzzle list, Reset-from-story, forced-landscape, debug-mode, and the
-  pause-on-solve "View story" step are all implemented and covered by the
-  automated suite (27/27 passing), plus the real-device-resolution
-  calculation above.
+- Puzzle list, Reset-from-story, forced-landscape, debug-mode, the
+  pause-on-solve "View story" step, and dictionary lookup (manual-dialog
+  button in the grid, hold-word in the story screen) are all implemented
+  and covered by the automated suite (30/30 passing), plus the
+  real-device-resolution calculation above.
 - **Not yet confirmed hands-on a real device by the user** for the list,
-  landscape, or pause-on-solve features specifically (the earlier freeze fix
-  *was* confirmed hands-on; these newer features have only been verified via
-  the test harness and the resolution calculation). If the user reports back
+  landscape, pause-on-solve, or dictionary-lookup features specifically
+  (the earlier freeze fix *was* confirmed hands-on; these newer features
+  have only been verified via the test harness and the resolution
+  calculation). Dictionary lookup in particular also depends on the device
+  already having StarDict dictionary data installed (the same requirement
+  reading-mode lookup already has) — if lookups return nothing on-device,
+  check that first before assuming a plugin bug. If the user reports back
   from real-device testing, treat that the same way session 1's bugs were
   handled: reproduce the exact reported symptom as a new assertion in
   `dailyspell_spec.lua`, confirm it fails, fix, confirm it passes.

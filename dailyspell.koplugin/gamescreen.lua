@@ -14,12 +14,14 @@ local Device = require("device")
 local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local OverlapGroup = require("ui/widget/overlapgroup")
+local ReaderDictionary = require("apps/reader/modules/readerdictionary")
 local ScrollTextWidget = require("ui/widget/scrolltextwidget")
 local Size = require("ui/size")
 local TextWidget = require("ui/widget/textwidget")
@@ -81,6 +83,31 @@ local function restoreRotationFor(widget)
     Screen:setRotationMode(widget._prev_rotation_mode)
     widget._prev_rotation_mode = nil
   end
+end
+
+-- Lazy singleton: a lookup carries no per-puzzle state, so one instance can
+-- serve both screens for the whole plugin lifetime. Mirrors how FileManager
+-- itself runs ReaderDictionary without a document (filemanager.lua's own
+-- `ReaderDictionary:new{ ui = self }") -- every self.ui.X access in
+-- readerdictionary.lua/dictquicklookup.lua is nil-guarded except
+-- ReaderDictionary:init()'s unconditional self.ui.menu:registerToMainMenu(),
+-- hence the no-op menu stub below.
+local dictionary
+local function getDictionary()
+  if not dictionary then
+    local ui_stub = { menu = { registerToMainMenu = function() end } }
+    dictionary = ReaderDictionary:new{ ui = ui_stub }
+    ui_stub.dictionary = dictionary
+  end
+  return dictionary
+end
+
+-- Strips leading/trailing punctuation a story-text word may carry (quotes,
+-- commas, em/en dashes) so e.g. holding on "story," looks up "story".
+local function lookupWord(word)
+  local trimmed = word:gsub("^%A+", ""):gsub("%A+$", "")
+  if trimmed == "" then return end
+  getDictionary():onLookupWord(trimmed, true)
 end
 
 local PuzzleScreen = InputContainer:extend{
@@ -346,6 +373,8 @@ function PuzzleScreen:buildActionRow()
   if self.state.state == "solved" then
     return HorizontalGroup:new{
       Button:new{ text = _("View story"), padding_h = Size.padding.large, callback = function() self:goToStory() end },
+      HorizontalSpan:new{ width = Size.span.horizontal_default },
+      Button:new{ text = _("Dictionary"), padding_h = Size.padding.large, callback = function() self:onDictionaryPressed() end },
     }
   end
 
@@ -358,6 +387,8 @@ function PuzzleScreen:buildActionRow()
     Button:new{ text = _("Reset"), padding_h = Size.padding.large, callback = function() self:onResetPressed() end },
     HorizontalSpan:new{ width = Size.span.horizontal_default },
     Button:new{ text = hint_text, padding_h = Size.padding.large, callback = function() self:onHintsPressed() end },
+    HorizontalSpan:new{ width = Size.span.horizontal_default },
+    Button:new{ text = _("Dictionary"), padding_h = Size.padding.large, callback = function() self:onDictionaryPressed() end },
   }
 end
 
@@ -519,6 +550,10 @@ function PuzzleScreen:onValidatePressed()
   self:afterAction()
 end
 
+function PuzzleScreen:onDictionaryPressed()
+  getDictionary():onShowDictionaryLookup()
+end
+
 function PuzzleScreen:onRevealSolutionPressed()
   UIManager:show(ConfirmBox:new{
     text = _("Reveal the full solution? You can still reset afterwards to try again."),
@@ -598,6 +633,29 @@ function StoryScreen:init()
     width = Screen:getWidth() - Size.padding.default * 2,
     height = text_h,
   }
+
+  -- ScrollTextWidget doesn't wire a hold gesture to anything by default.
+  -- TextBoxWidget:onHoldWord (a single-event word lookup) is dead under the
+  -- xtext renderer -- koreader's own textboxwidget_spec.lua comments out its
+  -- only test of it as "not implemented when use_xtext=true", and use_xtext
+  -- defaults on (textboxwidget.lua's own `use_xtext = G_reader_settings:
+  -- nilOrTrue("use_xtext")`). onHoldStartText/onHoldReleaseText is the still
+  -- live pair (actively unit-tested, and named by textboxwidget.lua's own
+  -- comment as what a widget like this should wire up) that resolves a
+  -- hold to the word(s) under it; a plain hold with no real drag between
+  -- start and release resolves to the single word held.
+  scroll_text.ges_events.HoldStartLookup = {
+    GestureRange:new{ ges = "hold", range = function() return scroll_text.dimen end },
+  }
+  scroll_text.ges_events.HoldReleaseLookup = {
+    GestureRange:new{ ges = "hold_release", range = function() return scroll_text.dimen end },
+  }
+  function scroll_text:onHoldStartLookup(_, ges)
+    return self.text_widget:onHoldStartText(nil, ges)
+  end
+  function scroll_text:onHoldReleaseLookup(_, ges)
+    return self.text_widget:onHoldReleaseText(lookupWord, ges)
+  end
 
   local next_data = puzzles.next(self.puzzle_id)
   local button_row = HorizontalGroup:new{}
