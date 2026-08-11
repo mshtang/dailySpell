@@ -27,7 +27,7 @@ Run the full suite with:
 cd /home/<username>/other_repos/koreader && ./kodev test front dailyspell
 ```
 
-As of the latest work in this file, **30/30 tests pass**.
+As of the latest work in this file, **27/27 tests pass**.
 
 Why a whole separate KOReader checkout exists: `engine.lua` (pure game
 logic) is unit-testable standalone, but the UI layer (`gamescreen.lua`,
@@ -263,7 +263,131 @@ each now finds and taps the real "View story" button first (`real_tap_on`),
 matching the actual new user path. No tests were added or removed, all
 27/27 still pass.
 
-### Session 5 — dictionary lookup (manual dialog in the grid, hold-word in the story)
+### Session 5 — wrap-arrow glyph and centering fix
+
+**Bug fixed: the row-wrap indicator wasn't vertically centered on its
+adjacent tile.** `buildMarginSlot()` (the fixed-width slot floating the
+wrap arrow in the row margin, added in session 1) used an `OverlapGroup`
+with `overlap_align = "center"`. Looking at `OverlapGroup:paintTo()`
+(koreader core) confirmed `overlap_align` only ever adjusts the *x*
+position — it always paints its child at the same `y` it was given, i.e.
+pinned to the top of the tile-height slot, not centered against the
+adjacent square. Switched to `CenterContainer` (koreader core, centers its
+one child on both axes), which fixes the vertical alignment for free.
+
+**First glyph attempt (real arrow characters) failed visually — root
+cause was font coverage, not just alignment.** Initially swapped
+`"<"`/`">"` for `"\u{2190}"`/`"\u{2192}"` (←/→). The user's screenshot
+showed these rendering as oversized, heavy, mismatched icon-style arrows
+overlapping the grid edge — nothing like the crisp UI font used for
+letters/digits. Root cause, confirmed by parsing the actual font file's
+`cmap` table (`resources/fonts/noto/NotoSans-Regular.ttf`, `cfont`'s
+backing font): **NotoSans-Regular has no glyph at all for U+2190/U+2192**,
+so KOReader was silently substituting a fallback font with a completely
+different, heavier arrow style. (The earlier justification — "precedent
+exists for `\u{2192}` in `touchmenu.lua`" — was true but irrelevant: that
+precedent doesn't establish the *current UI font* actually has the glyph.
+Don't repeat that reasoning gap; check the actual font's cmap, not just
+"a string literal like this exists somewhere in the codebase.")
+
+**Final glyph choice: `"\u{2039}"`/`"\u{203A}"` (‹ / ›, single angle
+quotation marks / chevrons)** — confirmed present in NotoSans-Regular's
+own cmap (along with `«`/`»` and `–`/`—` as fallback options also
+confirmed present, if chevrons ever need revisiting), so they render in
+the *same* font as everything else: small, thin, and matching the rest of
+the UI. Reads naturally as a "continues this way" indicator (same
+convention as an iOS-style disclosure chevron), while ASCII `<`/`>` reads
+more like a comparison operator, which was the original complaint.
+
+Extended the existing "should show wrap arrows in the row margin..." test
+in `dailyspell_spec.lua` with positive assertions on the margin slot's own
+text (previously it only asserted the *square* didn't contain an arrow
+glyph, never checked what the margin slot actually showed) — asserts the
+chevron codepoints directly. 27/27 still pass (no tests added/removed, one
+extended).
+
+**Vertical-centering fix (still applies): `OverlapGroup` → `CenterContainer`.**
+`buildMarginSlot()` used an `OverlapGroup` with `overlap_align = "center"`.
+Looking at `OverlapGroup:paintTo()` (koreader core) confirmed
+`overlap_align` only ever adjusts the *x* position — it always paints its
+child at the same `y` it was given, i.e. pinned to the top of the
+tile-height slot, not centered against the adjacent square. Switched to
+`CenterContainer` (koreader core, centers its one child on both axes),
+which fixes the vertical alignment for free. This part of the fix held up
+fine in the user's screenshot — the chevrons in that screenshot (before
+the font-glyph fix) *were* vertically centered, just ugly.
+
+**Not visually confirmed on-screen this session** for the *final* chevron
+choice (only the earlier, rejected arrow glyph was actually screenshotted
+by the user) — this dev environment (WSL2) has an X display but lacks
+input-simulation and screenshot-conversion tooling (`xdotool`,
+`netpbm`/Pillow) needed to drive the real emulator window and capture it
+directly. Verified instead by parsing the real font file's cmap table
+(see above) to confirm glyph coverage, plus the regression test. If this still looks
+off on-device, it's a good candidate to actually wire up screenshot
+verification (`/run-skill-generator`) rather than repeat this reasoning.
+
+### Session 6 — punctuation was being stripped from every puzzle
+
+**Bug found: `engine.lua` assumed Volume 1 never preserves punctuation, and
+that assumption was backwards.** The user noticed the koreader grid for
+2025-11-13 didn't match a real-site screenshot (missing commas/apostrophes/
+curly quotes as fillable squares). `puzzledata.lua`'s stored `quote` strings
+already contain punctuation characters byte-for-byte from the site, but
+`M.init_puzzle` hardcoded `allow_punctuation=false`, so `build_grid` silently
+stripped all of it via `normalize_quote`'s `[^A-Z ]` gsub.
+
+**Confirmed by reading the site's live bundle, not just guessing.** Fetched
+`puzzles-*.js`/`puzzleState-*.js` from the live site and found the actual
+puzzle-loading pipeline (a local function `te()` in `puzzles.js`, unrelated
+to `engine.lua`'s own `M.te`-named alias) unconditionally sets
+`allowPunctuation: true` on every puzzle object before it ever reaches the
+grid-builder — the per-puzzle JSON itself never carries this flag at all.
+Copied the site's actual minified `b()`/`k()`/`le()` functions verbatim into
+a throwaway Node script and ran them against our stored quote for
+2025-11-13: the output matched the user's screenshot exactly, cell for
+cell (bank column contents, comma/apostrophe placement, everything). Fix:
+`M.init_puzzle` now passes `true` instead of `false`.
+
+**Second, latent bug this exposed: bank letter sort order.** The site's own
+sort comparator (`ae()`) sorts A-Z letters before any other character
+within a bank column. `engine.lua`'s `letter_sort` did a plain
+`a.value < b.value` string comparison, which was harmless when every bank
+value was always an uppercase letter (comma/apostrophe never occurred), but
+now sorts ASCII punctuation like `,` and `'` *before* letters (they're lower
+in byte value than `'A'`) — backwards from the site. Fixed `letter_sort` to
+classify by `is_upper_letter` first, matching `ae()`.
+
+**Third, unrelated bug this exposed via test failure: `tileSize()`'s height
+budget didn't account for real per-tile overhead.** With punctuation now
+counted, at least one puzzle (2026-02-21) needs 6 grid rows instead of 5 —
+session 2's "rows never exceed 5, height path is just a safety net" finding
+no longer holds. That pushed a pre-existing, previously-harmless rounding
+gap over the edge: `Button` widgets render ~4px taller than their own
+nominal `tile_size` (border/margin isn't height-compensated, same class of
+issue noted in session 1's row-jitter fix), so dividing the available
+height by row count alone overestimates what actually fits. Fixed by
+measuring one throwaway `Button`'s real overhead and subtracting it per row
+in `tileSize()`'s height calculation.
+
+**Testing gotcha hit while chasing a 4th, seemingly-impossible failure:**
+`LuaSettings:open(path)` (koreader core) silently falls back to reading
+`path .. ".old"` if the main file can't be read/doesn't exist. The 140-puzzle
+sweep test's shared session-store file (`/tmp/dailyspell_spec_settings_sweep.lua`)
+had accumulated a `.old` backup from a much earlier (pre-fix) run; deleting
+only the main file before the test still let stale, wrong-schema saved
+sessions leak back in via the `.old` fallback, corrupting the freshly-built
+grid on load and producing bizarre, hard-to-explain wrong-letter mismatches
+that looked like an engine bug but weren't. Both sweep tests now
+`os.remove()` **both** the main file and its `.old` sibling before their
+loop starts. If a future sweep-style test using `LuaSettings:open()` on a
+fixed `/tmp` path ever shows inexplicable stale-looking state, check for a
+`.old` file before assuming the code is wrong.
+
+All three real bugs fixed, 29/29 tests passing (two new sweep tests were
+added since the 27/27 baseline; no existing test needed rewriting).
+
+### Session 7 — dictionary lookup (manual dialog in the grid, hold-word in the story)
 
 **Feature: reuse KOReader's own dictionary popup, not a hand-rolled one.**
 The user wanted to look up a word while playing, without leaving the
@@ -332,24 +456,28 @@ elsewhere in the koreader suite) — this avoids depending on real `sdcv`/
 StarDict dictionary files being present in the test environment, while
 still exercising every line of *our* code (button wiring, gesture wiring,
 word resolution, punctuation trimming) through the real widget tree. No
-existing test needed changing. 30/30 tests passing.
+existing test needed changing. 32/32 tests passing.
 
 ### Current status
 
 - Puzzle list, Reset-from-story, forced-landscape, debug-mode, the
-  pause-on-solve "View story" step, and dictionary lookup (manual-dialog
-  button in the grid, hold-word in the story screen) are all implemented
-  and covered by the automated suite (30/30 passing), plus the
-  real-device-resolution calculation above.
+  pause-on-solve "View story" step, the wrap-arrow glyph/centering fix,
+  correct punctuation-preserving grids (with the matching bank-sort and
+  tile-sizing fixes), and dictionary lookup (manual-dialog button in the
+  grid, hold-word in the story screen) are all implemented and covered by
+  the automated suite (32/32 passing), plus the real-device-resolution
+  calculation from session 2.
 - **Not yet confirmed hands-on a real device by the user** for the list,
-  landscape, pause-on-solve, or dictionary-lookup features specifically
-  (the earlier freeze fix *was* confirmed hands-on; these newer features
-  have only been verified via the test harness and the resolution
-  calculation). Dictionary lookup in particular also depends on the device
-  already having StarDict dictionary data installed (the same requirement
-  reading-mode lookup already has) — if lookups return nothing on-device,
-  check that first before assuming a plugin bug. If the user reports back
-  from real-device testing, treat that the same way session 1's bugs were
-  handled: reproduce the exact reported symptom as a new assertion in
-  `dailyspell_spec.lua`, confirm it fails, fix, confirm it passes.
+  landscape, pause-on-solve, wrap-arrow, or dictionary-lookup features
+  specifically (the earlier freeze fix *was* confirmed hands-on; these
+  newer features have only been verified via the test harness, the
+  resolution calculation, and (for the wrap arrows) source-level reasoning
+  about paint math). Dictionary lookup in particular also depends on the
+  device actually having StarDict dictionary data installed (the same
+  requirement reading-mode lookup already has) — if lookups return nothing
+  on-device, check that first before assuming a plugin bug. If the user
+  reports back from real-device testing, treat that the same way session
+  1's bugs were handled: reproduce the exact reported symptom as a new
+  assertion in `dailyspell_spec.lua`, confirm it fails, fix, confirm it
+  passes.
 - No known open bugs.

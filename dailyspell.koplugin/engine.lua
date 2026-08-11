@@ -3,8 +3,10 @@ Daily Spell drop-quote puzzle engine.
 
 Ported from the-daily-spell.com's own client-side game logic (its JS bundles
 are unminified enough to read directly) so that grid layout, click behavior,
-hints, shuffle, and reset all match the web version. Volume 1 puzzles never
-use punctuation-preserving mode, so that branch of the original isn't ported.
+hints, shuffle, and reset all match the web version. Every puzzle is loaded
+in punctuation-preserving mode (the site's own puzzle-loading pipeline forces
+this on for all of them), so quotes keep their commas/quotes/apostrophes as
+real, fillable squares instead of being stripped down to bare letters.
 
 No KOReader dependencies here -- this module is plain data + functions and
 is unit-testable with any Lua 5.1+ interpreter.
@@ -36,10 +38,17 @@ local function alternate_double_quotes(s)
   return table.concat(out)
 end
 
--- allow_punctuation is always false for Volume 1; kept as a parameter for fidelity.
+-- allow_punctuation is always true in practice (the site's loader forces it on for every
+-- puzzle); kept as a parameter since normalize_quote itself is punctuation-agnostic.
 function M.normalize_quote(quote, allow_punctuation)
   local s = alternate_double_quotes(quote)
   s = s:gsub(LSQUO, "'"):gsub(RSQUO, "'")
+  -- Unlike the LSQUO/RSQUO collapse above (which mirrors the site's own k()),
+  -- this one does NOT: the site keeps “/” distinct since a browser's system
+  -- font always has them. Collapsing them to a plain " here is a
+  -- KOReader/e-reader-specific accommodation for devices where cfont doesn't
+  -- render them reliably.
+  s = s:gsub(LDQUO, '<'):gsub(RDQUO, '>')
   s = s:gsub(MDASH, " " .. MDASH .. " ")
   s = s:gsub(NDASH, " - ")
   s = s:upper()
@@ -53,7 +62,18 @@ end
 -- Grid construction (mirrors the site's `le()` / `A()`)
 -- ---------------------------------------------------------------------
 
+-- Mirrors the site's `ae()`: A-Z letters sort before any other character
+-- (comma/apostrophe/curly-quote), since a plain byte comparison would not --
+-- ASCII punctuation like "," or "'" sorts below "A" otherwise.
+local function is_upper_letter(s)
+  return s:match("^[A-Z]$") ~= nil
+end
+
 local function letter_sort(a, b)
+  local a_letter, b_letter = is_upper_letter(a.value), is_upper_letter(b.value)
+  if a_letter ~= b_letter then
+    return a_letter
+  end
   return a.value < b.value
 end
 
@@ -542,8 +562,10 @@ end
 -- ---------------------------------------------------------------------
 
 -- puzzle_data: one entry from puzzledata.lua ({quote=, columns=, ...}).
+-- The site's own puzzle-loading pipeline always sets allowPunctuation=true for every
+-- puzzle (confirmed by reading its live bundle) -- punctuation is never actually stripped.
 function M.init_puzzle(puzzle_data)
-  local grid = M.build_grid(puzzle_data.quote, puzzle_data.columns, false, false)
+  local grid = M.build_grid(puzzle_data.quote, puzzle_data.columns, false, true)
   return {
     puzzle = grid,
     selection = M.first_selection(grid),

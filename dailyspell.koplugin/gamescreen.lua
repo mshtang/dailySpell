@@ -9,6 +9,7 @@ decoration -- KOReader's own default look, nothing added on top of it.
 local Blitbuffer = require("ffi/blitbuffer")
 local BottomContainer = require("ui/widget/container/bottomcontainer")
 local Button = require("ui/widget/button")
+local CenterContainer = require("ui/widget/container/centercontainer")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Device = require("device")
 local Font = require("ui/font")
@@ -20,7 +21,6 @@ local HorizontalSpan = require("ui/widget/horizontalspan")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LineWidget = require("ui/widget/linewidget")
-local OverlapGroup = require("ui/widget/overlapgroup")
 local ReaderDictionary = require("apps/reader/modules/readerdictionary")
 local ScrollTextWidget = require("ui/widget/scrolltextwidget")
 local Size = require("ui/size")
@@ -213,9 +213,16 @@ function PuzzleScreen:tileSize()
   local avail_w = Screen:getWidth() - Size.margin.default * 2
   local tile_w = math.floor(avail_w / (cols + 0.8))
 
-  -- Height: the bank's tallest column, stacked above every grid row.
+  -- Height: the bank's tallest column, stacked above every grid row. A
+  -- rendered tile is a few px taller than its own nominal size (Button
+  -- pre-compensates its *width* for border+margin, not its height -- see
+  -- buildSquareWidget's comment on this), so dividing avail_h by the row
+  -- count alone overestimates what actually fits; measure the real overhead
+  -- once and subtract it per row.
   local avail_h = Screen:getHeight() - self:chromeHeight()
-  local tile_h = math.floor(avail_h / (max_bank_rows + rows))
+  local rows_total = max_bank_rows + rows
+  local overhead = self:buildLetterWidget({ value = "" }, 100):getSize().h - 100
+  local tile_h = math.floor(avail_h / rows_total) - overhead
 
   local tile_size = math.min(tile_w, tile_h)
   local min_size = Screen:scaleBySize(16)
@@ -282,15 +289,17 @@ end
 -- used on both sides of every row (grid *and* bank) so a row that happens to
 -- have an arrow doesn't shift its own letter columns out of alignment with
 -- every other row -- the arrow floats in a shared margin instead of sharing
--- space with a letter tile.
+-- space with a letter tile. CenterContainer (not OverlapGroup, which only
+-- ever centers horizontally -- it paints its child at the slot's own `y`
+-- with no vertical adjustment) centers the arrow on both axes, so it lines
+-- up with the vertical center of the adjacent tile rather than its top edge.
 function PuzzleScreen:buildMarginSlot(text, margin_w, tile_size)
-  return OverlapGroup:new{
+  return CenterContainer:new{
     dimen = Geom:new{ w = margin_w, h = tile_size },
     TextWidget:new{
       text = text,
       face = Font:getFace("cfont", math.max(10, math.floor(tile_size * 0.5))),
       fgcolor = Blitbuffer.COLOR_GRAY,
-      overlap_align = "center",
     },
   }
 end
@@ -308,11 +317,11 @@ function PuzzleScreen:buildGridWidget(tile_size)
     local first_sq, last_sq = row[1], row[#row]
     local left_arrow = first_sq and not first_sq.is_blank and first_sq.wrap_direction == "left"
     local right_arrow = last_sq and not last_sq.is_blank and last_sq.wrap_direction == "right"
-    table.insert(hgroup, self:buildMarginSlot(left_arrow and "<" or "", margin_w, tile_size))
+    table.insert(hgroup, self:buildMarginSlot(left_arrow and "\u{2039}" or "", margin_w, tile_size))
     for _, sq in ipairs(row) do
       table.insert(hgroup, self:buildSquareWidget(sq, tile_size))
     end
-    table.insert(hgroup, self:buildMarginSlot(right_arrow and ">" or "", margin_w, tile_size))
+    table.insert(hgroup, self:buildMarginSlot(right_arrow and "\u{203A}" or "", margin_w, tile_size))
     table.insert(rows_group, hgroup)
   end
   return rows_group
