@@ -45,6 +45,26 @@ local openPuzzle -- forward declaration; defined near the bottom of this file
 -- grid into.
 local ACTION_ROW_GAP = Size.padding.large * 2
 
+-- Tighter title-bar button padding than the koreader default (11): measured
+-- via a throwaway TitleBar in the real emulator (title bar height 51px -> 44px
+-- at width=800), with the close icon's own rendered size untouched (governed
+-- by right_icon_size_ratio, not button_padding) -- only the padding/tap-zone
+-- cushion around it shrinks, and it stays generously tappable regardless
+-- since IconButton's own padding_left/padding_bottom (in titlebar.lua) are
+-- fixed multiples of the icon size, independent of this value.
+local TITLEBAR_BUTTON_PADDING = Screen:scaleBySize(6)
+
+-- Tighter action/hints-row buttons than the koreader Button default (font 20,
+-- default padding_v), measured the same way (button height 40px -> 32px at
+-- width=800) so the two rows at the bottom of the screen cost less of the
+-- height budget tileSize() has to fit the bank and grid into.
+local ACTION_BUTTON_FONT_SIZE = 16
+local ACTION_BUTTON_PADDING_V = Size.padding.tiny
+
+-- #656565: darker than koreader's own COLOR_GRAY_9 (0x99), per request, for
+-- the grid's non-fillable squares.
+local BLANK_SQUARE_BG = Blitbuffer.Color8(0x65)
+
 -- Debug escape hatch (see main.lua's hold_callback on the main menu entry):
 -- when on, forceLandscapeFor() below is a no-op, so the play/story screens
 -- render in whatever orientation the device is already in. Meant for
@@ -183,12 +203,37 @@ function PuzzleScreen:init()
   self:render()
 end
 
+-- Folds the "N hints used" note into the title string itself rather than
+-- giving it its own row below the action row: left-aligning the title bar
+-- (see buildTitleBar()) frees up horizontal space to its right that a
+-- centered title didn't have, and a single-line TitleBar's *height* doesn't
+-- depend on how long its text is (only truncates), so this costs zero extra
+-- vertical space -- unlike the row it replaces.
 function PuzzleScreen:titleText()
   local p = self.puzzle_data
-  if p.chapter_title then
-    return _("Ch. ") .. p.chapter_num .. ": " .. p.chapter_title .. "   (" .. p.date .. ")"
+  local title = p.chapter_title
+    and (_("Ch. ") .. p.chapter_num .. ": " .. p.chapter_title .. "   (" .. p.date .. ")")
+    or p.date
+  local hints_used = self.state.hints_used
+  if hints_used and hints_used > 0 then
+    local hints_text = hints_used == 1 and _("1 hint used") or (hints_used .. _(" hints used"))
+    title = title .. "   \u{00B7}   " .. hints_text
   end
-  return p.date
+  return title
+end
+
+-- Shared by chromeHeight() (which must measure exactly what render() will
+-- actually show) and render() itself.
+function PuzzleScreen:buildTitleBar(close_callback)
+  return TitleBar:new{
+    width = Screen:getWidth(),
+    title = self:titleText(),
+    align = "left",
+    with_bottom_line = true,
+    button_padding = TITLEBAR_BUTTON_PADDING,
+    close_callback = close_callback,
+    show_parent = self,
+  }
 end
 
 local function square_label(sq)
@@ -200,31 +245,25 @@ end
 -- padding) -- i.e. everything tileSize() must leave height for so the bank
 -- and grid themselves never need to scroll.
 --
--- The hints row (three extra buttons, shown once the user taps "Hints") and
--- the "N hints used" note (shown once the first hint is actually used) both
--- render *below* the action row -- see render() -- but are only added to
--- `content` conditionally, on self.hints_open/self.state.hints_used. Both
--- are reserved here unconditionally regardless of current state: tileSize()
--- runs fresh on every render(), so sizing the budget off only the *current*
--- state would shrink the bank/grid tiles the instant hints_open flips on,
--- and would still overflow the screen on any puzzle tall enough that the
+-- The hints row (three extra buttons, shown once the user taps "Hints")
+-- renders *below* the action row -- see render() -- but is only added to
+-- `content` conditionally, on self.hints_open. It's reserved here
+-- unconditionally regardless of current state: tileSize() runs fresh on
+-- every render(), so sizing the budget off only the *current* state would
+-- shrink the bank/grid tiles the instant hints_open flips on, and would
+-- still overflow the screen on any puzzle tall enough that the
 -- unconditional part alone already used up all the spare height (the
 -- original bug this fixes -- reproduced on puzzle 2025-11-16, where opening
 -- Hints pushed the hints row 31px past the bottom of the screen).
+--
+-- The "N hints used" note used to be a second such conditionally-rendered
+-- block here too, but it's now folded into the title bar's own title text
+-- (see titleText()/buildTitleBar()) -- which doesn't change the title bar's
+-- height -- so it needs no reservation of its own any more.
 function PuzzleScreen:chromeHeight()
-  local titlebar_h = TitleBar:new{
-    width = Screen:getWidth(),
-    title = self:titleText(),
-    with_bottom_line = true,
-    close_callback = function() end,
-    show_parent = self,
-  }:getHeight()
+  local titlebar_h = self:buildTitleBar(function() end):getHeight()
   local action_row_h = self:buildActionRow():getSize().h
   local hints_row_h = self:buildHintsRow():getSize().h
-  local hints_used_h = TextWidget:new{
-    text = _("1 hint used"),
-    face = Font:getFace("xx_smallinfofont"),
-  }:getSize().h
   return 2 * Size.padding.default -- the FrameContainer's own top+bottom padding
     + titlebar_h
     + Size.padding.default -- span before the bank
@@ -232,7 +271,6 @@ function PuzzleScreen:chromeHeight()
     + ACTION_ROW_GAP -- span before the action row
     + action_row_h
     + Size.padding.default + hints_row_h -- span + hints row, once opened
-    + Size.padding.default + hints_used_h -- span + hints-used note, once used
 end
 
 -- The bank's tallest column, by *total* letter count -- fixed for the whole
@@ -288,7 +326,7 @@ function PuzzleScreen:buildSquareWidget(sq, tile_size)
     -- (its getSize() unconditionally calls self[1]:getSize()).
     return LineWidget:new{
       dimen = Geom:new{ w = tile_size, h = tile_size },
-      background = Blitbuffer.COLOR_GRAY_9,
+      background = BLANK_SQUARE_BG,
     }
   end
 
@@ -314,6 +352,10 @@ function PuzzleScreen:buildSquareWidget(sq, tile_size)
     bordersize = Size.border.thin,
     padding = 0,
     background = bg,
+    -- Button defaults to Size.radius.button (rounded corners) on any
+    -- non-nil background; squares/letters should look like plain flat grid
+    -- cells even when highlighted.
+    radius = 0,
     text_font_size = math.max(10, math.floor(tile_size * 0.45)),
     callback = function() self:onSquareTap(sq.id) end,
   }
@@ -330,6 +372,7 @@ function PuzzleScreen:buildLetterWidget(letter, tile_size)
     bordersize = Size.border.thin,
     padding = 0,
     background = selected and Blitbuffer.COLOR_GRAY_D or nil,
+    radius = 0, -- see buildSquareWidget()'s comment on this
     text_font_size = math.max(10, math.floor(tile_size * 0.45)),
     callback = function() self:onLetterTap(letter.id) end,
   }
@@ -424,6 +467,21 @@ function PuzzleScreen:buildBankWidget(tile_size)
   }
 end
 
+-- Shared by every action-row and hints-row button below: a smaller font and
+-- tighter vertical padding than koreader's own Button defaults (measured via
+-- a throwaway Button: 40px -> 32px tall at width=800), so these two rows
+-- cost less of the height budget tileSize() has to fit the bank and grid
+-- into. See ACTION_BUTTON_FONT_SIZE/ACTION_BUTTON_PADDING_V above.
+function PuzzleScreen:buildButton(text, callback)
+  return Button:new{
+    text = text,
+    padding_h = Size.padding.large,
+    padding_v = ACTION_BUTTON_PADDING_V,
+    text_font_size = ACTION_BUTTON_FONT_SIZE,
+    callback = callback,
+  }
+end
+
 -- Once solved (by self or by full reveal), the action row becomes a single
 -- "View story" button: the fully-filled grid stays on screen so the user
 -- actually gets to see it, rather than being whisked straight to the story
@@ -431,46 +489,40 @@ end
 function PuzzleScreen:buildActionRow()
   if self.state.state == "solved" then
     return HorizontalGroup:new{
-      Button:new{ text = _("View story"), padding_h = Size.padding.large, callback = function() self:goToStory() end },
+      self:buildButton(_("View story"), function() self:goToStory() end),
       HorizontalSpan:new{ width = Size.span.horizontal_default },
-      Button:new{ text = _("Dictionary"), padding_h = Size.padding.large, callback = function() self:onDictionaryPressed() end },
+      self:buildButton(_("Dictionary"), function() self:onDictionaryPressed() end),
     }
   end
 
   local hint_text = self.hint_pick_mode and _("Pick a square or letter…") or _("Hints")
   return HorizontalGroup:new{
-    Button:new{ text = _("Shuffle"), padding_h = Size.padding.large, callback = function() self:onShufflePressed() end },
+    self:buildButton(_("Shuffle"), function() self:onShufflePressed() end),
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Drop singles"), padding_h = Size.padding.large, callback = function() self:onDropSinglesPressed() end },
+    self:buildButton(_("Drop singles"), function() self:onDropSinglesPressed() end),
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Reset"), padding_h = Size.padding.large, callback = function() self:onResetPressed() end },
+    self:buildButton(_("Reset"), function() self:onResetPressed() end),
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = hint_text, padding_h = Size.padding.large, callback = function() self:onHintsPressed() end },
+    self:buildButton(hint_text, function() self:onHintsPressed() end),
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Dictionary"), padding_h = Size.padding.large, callback = function() self:onDictionaryPressed() end },
+    self:buildButton(_("Dictionary"), function() self:onDictionaryPressed() end),
   }
 end
 
 function PuzzleScreen:buildHintsRow()
   return HorizontalGroup:new{
-    Button:new{ text = _("Reveal a letter"), padding_h = Size.padding.large, callback = function() self:onHintRevealPressed() end },
+    self:buildButton(_("Reveal a letter"), function() self:onHintRevealPressed() end),
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Validate letters"), padding_h = Size.padding.large, callback = function() self:onValidatePressed() end },
+    self:buildButton(_("Validate letters"), function() self:onValidatePressed() end),
     HorizontalSpan:new{ width = Size.span.horizontal_default },
-    Button:new{ text = _("Reveal full solution"), padding_h = Size.padding.large, callback = function() self:onRevealSolutionPressed() end },
+    self:buildButton(_("Reveal full solution"), function() self:onRevealSolutionPressed() end),
   }
 end
 
 function PuzzleScreen:render()
   local tile_size = self:tileSize()
 
-  local titlebar = TitleBar:new{
-    width = Screen:getWidth(),
-    title = self:titleText(),
-    with_bottom_line = true,
-    close_callback = function() self:onClose() end,
-    show_parent = self,
-  }
+  local titlebar = self:buildTitleBar(function() self:onClose() end)
 
   local content = VerticalGroup:new{
     align = "left",
@@ -486,14 +538,6 @@ function PuzzleScreen:render()
   if self.hints_open then
     table.insert(content, VerticalSpan:new{ width = Size.padding.default })
     table.insert(content, self:buildHintsRow())
-  end
-
-  if self.state.hints_used and self.state.hints_used > 0 then
-    table.insert(content, VerticalSpan:new{ width = Size.padding.default })
-    table.insert(content, TextWidget:new{
-      text = self.state.hints_used == 1 and _("1 hint used") or (self.state.hints_used .. _(" hints used")),
-      face = Font:getFace("xx_smallinfofont"),
-    })
   end
 
   self[1] = FrameContainer:new{

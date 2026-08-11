@@ -558,6 +558,100 @@ all 140 puzzles. Confirmed it fails against the pre-fix code (reproducing
 puzzle `2025-11-16`'s overflow) and passes with the fix. 35/35 tests passing
 (34 prior + 1 new).
 
+### Session 10 — PuzzleScreen chrome shrunk to win back bank/grid height
+
+**Request, from a screenshot of puzzle `2025-11-16` (a tall one) with Hints
+open:** the bank/grid area was cramped because the chrome around it (title
+bar, action buttons) ate too much of the screen. Five specific asks: (1)
+shrink the title bar, keeping the close "X" reasonably tappable, (2) shift
+the title left and show the "N hints used" note in that freed space instead
+of its own row, (3) shrink the action/hints-row buttons, (4) no corner
+radius on the highlighted/selected tile, (5) darker gray (`#656565`) for
+non-fillable squares.
+
+**Measured every height trade-off with throwaway probes in the real
+emulator rather than guessing — and the obvious guess for (1) was wrong.**
+A throwaway `TitleBar`/`Button` busted spec (since deleted) showed that
+*shrinking the title font actually increases* `TitleBar:getHeight()` (51px
+→ 56-59px at font 18-14): `title_top_padding` is computed as
+`icon_baseline - text_baseline`, and a smaller font has a smaller baseline,
+so the gap needed to align it with the (font-independent) close-icon's
+baseline grows, not shrinks. The lever that actually works is
+`button_padding` (part of that same icon-baseline formula, and otherwise
+only a padding/tap-zone cushion around the icon — the icon's own rendered
+size is fixed by `right_icon_size_ratio`): default 11 → 6 (scaled) took
+51px → 44px with the close icon visually unchanged and still generously
+tappable (`IconButton`'s own `padding_left`/`padding_bottom` in
+`titlebar.lua` are large fixed multiples of the icon size, independent of
+`button_padding`). Same probe technique for (3): default `Button` (font 20)
+is 40px tall; font 16 + `padding_v = Size.padding.tiny` is 32px, with no
+other side effect found.
+
+**(2)'s "room in the title bar" is real, and bigger than it looks — the
+`TitleBar`'s `subtitle` field is the wrong tool for it.** Tried three
+options empirically: (a) leave the "N hints used" note as its own row
+(unchanged, ~34px reserved unconditionally — `Size.padding.default` +
+the note's own text height — regardless of whether it's currently shown,
+per session 9's fix), (b) add it via `TitleBar`'s built-in `subtitle`
+(measured 72px total — subtitle has its own line height *and* padding,
+costing more than it saves), (c) fold it directly into `titleText()`'s own
+string, appended after `align = "left"` frees up the row's right-hand
+space. (c) measured 44px total — because a single-line, non-multiline
+`TitleBar`'s height depends only on font metrics, never on string length,
+appending text to the title costs *zero* extra height. Went with (c):
+`titleText()` now appends `"   ·   N hint(s) used"` when
+`self.state.hints_used > 0`, and `chromeHeight()` no longer reserves
+anything for it at all (down from title+note costing ~85px combined to
+just 44px for the title alone). Swept the longest known `chapter_title`
+("Message in a Bottle") plus a padded-out "10 hints used" suffix at the
+narrowest tested width (800px): still no truncation (633px used of 750px
+available). `buildTitleBar()` is a new shared helper (`chromeHeight()` and
+`render()` were already constructing near-identical `TitleBar`s
+separately; now both go through it, so they can't drift out of sync on
+these new options).
+
+**(4): `Button` defaults to rounded corners on any non-nil `background`,
+which is exactly the selection-highlight mechanism from session 1's row-
+jitter fix.** `button.lua`'s own init: `radius = self.radius or
+Size.radius.button` whenever `self.background` is truthy, and neither
+`buildSquareWidget` nor `buildLetterWidget` had ever set `self.radius`
+explicitly (no reason to, before now). Fixed by passing `radius = 0`
+explicitly in both.
+
+**(5):** swapped `Blitbuffer.COLOR_GRAY_9` (`0x99`) for
+`Blitbuffer.Color8(0x65)` (exactly `#656565`, since `Color8` is a plain
+grayscale byte and `0x65` has equal R/G/B) in `buildSquareWidget`'s
+blank-square `LineWidget`.
+
+**Verification technique — solves session 5's documented dead end.**
+Session 5 noted this WSL2 environment has no `xdotool`/`netpbm`/Pillow to
+drive or capture the real emulator window, and left visual verification to
+source-level reasoning instead. Found a better path this session that needs
+none of that: `Device.screen:shot(path)` (the exact primitive behind
+koreader's own in-app `Screenshoter` widget, `frontend/ui/widget/
+screenshoter.lua`) dumps the *in-memory* blitbuffer straight to a PNG file
+—no display server, no window, no input simulation involved. A throwaway
+busted spec (since deleted) rendered the real `PuzzleScreen` for puzzle
+`2025-11-16` with hints open/used and a forced square selection, called
+`UIManager:_repaint()`, then `Screen:shot()`'d it — producing a real PNG
+confirmed visually to show all five fixes correctly (compact left-aligned
+title bar with the hint count folded in, smaller buttons, sharp-cornered
+selected tile, darker blank squares). Also rendered a single isolated
+300px `Button` the same way to unambiguously confirm square (not rounded)
+corners at a size too big to misjudge. **Worth reusing whenever this
+environment needs actual pixel-level UI verification again, not just
+`dailyspell_spec.lua` assertions** — no external tooling dependency at all,
+unlike the `xdotool`/screenshot-conversion path session 5 considered and
+couldn't use.
+
+Scoped to `PuzzleScreen` only (not `StoryScreen`) — the request and its
+motivating screenshot were specifically about the grid screen's chrome; `
+StoryScreen`'s own title bar/buttons were left untouched. No existing test
+needed changing (none pinned exact pixel geometry, or asserted on the
+removed "N hints used" `TextWidget`'s presence/content directly — only on
+overall content height fitting the screen, which still holds, with more
+margin than before). 35/35 tests passing, unchanged from the prior count.
+
 ### Current status
 
 - Puzzle list, Reset-from-story, forced-landscape, debug-mode, the
@@ -565,22 +659,24 @@ puzzle `2025-11-16`'s overflow) and passes with the fix. 35/35 tests passing
   correct punctuation-preserving grids (with the matching bank-sort and
   tile-sizing fixes), dictionary lookup (manual-dialog button in the
   grid, hold-word in the story screen — now actually working end to end,
-  not just wired up), and hint-row overflow protection (chromeHeight() now
-  reserves room for the hints row and the hints-used note, not just the
-  action row) are all implemented and covered by the automated suite
-  (35/35 passing), plus the real-device-resolution calculation from
-  session 2.
+  not just wired up), hint-row overflow protection (chromeHeight() now
+  reserves room for the hints row, not just the action row), and the
+  compacted PuzzleScreen chrome (shorter left-aligned title bar with the
+  hint count folded into its own text, smaller action/hints-row buttons,
+  square-cornered tile highlighting, darker non-fillable squares) are all
+  implemented and covered by the automated suite (35/35 passing), plus the
+  real-device-resolution calculation from session 2.
 - **Not yet confirmed hands-on a real device by the user** for the list,
-  landscape, pause-on-solve, wrap-arrow, or dictionary-lookup features
-  specifically (the earlier freeze fix *was* confirmed hands-on; these
-  newer features have only been verified via the test harness, the
-  resolution calculation, and (for the wrap arrows) source-level reasoning
-  about paint math). Dictionary lookup in particular also depends on the
-  device actually having StarDict dictionary data installed (the same
-  requirement reading-mode lookup already has) — if lookups return nothing
-  on-device, check that first before assuming a plugin bug. If the user
-  reports back from real-device testing, treat that the same way session
-  1's bugs were handled: reproduce the exact reported symptom as a new
-  assertion in `dailyspell_spec.lua`, confirm it fails, fix, confirm it
-  passes.
+  landscape, pause-on-solve, wrap-arrow, dictionary-lookup, or session-10
+  chrome-layout features specifically (the earlier freeze fix *was*
+  confirmed hands-on; these newer features have only been verified via the
+  test harness, the resolution calculation, and — for session 10
+  specifically — a real headless screenshot via `Device.screen:shot()`, see
+  above). Dictionary lookup in particular also depends on the device
+  actually having StarDict dictionary data installed (the same requirement
+  reading-mode lookup already has) — if lookups return nothing on-device,
+  check that first before assuming a plugin bug. If the user reports back
+  from real-device testing, treat that the same way session 1's bugs were
+  handled: reproduce the exact reported symptom as a new assertion in
+  `dailyspell_spec.lua`, confirm it fails, fix, confirm it passes.
 - No known open bugs.
