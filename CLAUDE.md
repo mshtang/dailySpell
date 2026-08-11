@@ -519,15 +519,56 @@ own empty-dict-dir early exit produces a normal "No dictionaries
 installed" result, which still flows all the way to a real `showDict()`/
 `DictQuickLookup` window. 34/34 tests passing (32 prior + 2 new).
 
+### Session 9 — hint buttons could overflow past the bottom of the screen
+
+**Bug reported: on puzzles where the bank+grid already used most of the
+screen, pressing "Hints" pushed its three buttons (Reveal a letter/Validate
+letters/Reveal full solution) partly or fully off screen.** Root cause:
+`chromeHeight()` — the fixed vertical budget `tileSize()` subtracts from
+`Screen:getHeight()` before sizing bank/grid tiles — only accounted for the
+title bar, the bank/grid spans, and the *action row*. It never accounted
+for the hints row or the "N hints used" note, both of which `render()`
+inserts *below* the action row, conditionally, only once the user taps
+"Hints" or actually uses a hint. Since `tileSize()` runs fresh on every
+`render()`, sizing tiles as large as possible against a budget that ignored
+those two conditional blocks meant a puzzle whose bank+grid already filled
+the leftover height had no room left once either block appeared.
+
+**Confirmed with a real repro, not just code reading.** Added a throwaway
+probe (since removed) that force-opened `hints_open` and re-rendered all
+140 puzzles: puzzle `2025-11-16` overflowed the emulator's 800px-tall test
+screen by 31px — reproducing the exact reported symptom.
+
+**Fix:** `chromeHeight()` now also adds a real `buildHintsRow()`'s height
+and a real "1 hint used" `TextWidget`'s height (each plus its own
+`Size.padding.default` span), matching exactly what `render()` conditionally
+inserts. Both are reserved *unconditionally*, regardless of the screen's
+current `hints_open`/`hints_used` state — reserving only for the current
+state would (a) still overflow the instant the state changed mid-session,
+since `tileSize()` doesn't know in advance it's about to grow the content,
+and (b) make bank/grid tiles visibly resize the moment hints were opened.
+Reserving both up front costs a slightly smaller max tile size on every
+puzzle, in exchange for the hints row never being pushed off screen and the
+grid never jumping size when hints are toggled.
+
+Added a new sweep test to `dailyspell_spec.lua` (next to the existing
+"tiles fit within the real screen height" sweep), covering the worst case —
+`hints_open = true` *and* `state.hints_used = 1` simultaneously — across
+all 140 puzzles. Confirmed it fails against the pre-fix code (reproducing
+puzzle `2025-11-16`'s overflow) and passes with the fix. 35/35 tests passing
+(34 prior + 1 new).
+
 ### Current status
 
 - Puzzle list, Reset-from-story, forced-landscape, debug-mode, the
   pause-on-solve "View story" step, the wrap-arrow glyph/centering fix,
   correct punctuation-preserving grids (with the matching bank-sort and
-  tile-sizing fixes), and dictionary lookup (manual-dialog button in the
+  tile-sizing fixes), dictionary lookup (manual-dialog button in the
   grid, hold-word in the story screen — now actually working end to end,
-  not just wired up) are all implemented and covered by the automated
-  suite (34/34 passing), plus the real-device-resolution calculation from
+  not just wired up), and hint-row overflow protection (chromeHeight() now
+  reserves room for the hints row and the hints-used note, not just the
+  action row) are all implemented and covered by the automated suite
+  (35/35 passing), plus the real-device-resolution calculation from
   session 2.
 - **Not yet confirmed hands-on a real device by the user** for the list,
   landscape, pause-on-solve, wrap-arrow, or dictionary-lookup features

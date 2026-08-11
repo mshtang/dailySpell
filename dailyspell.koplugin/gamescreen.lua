@@ -199,6 +199,18 @@ end
 -- the spans on either side of them, the action row, the frame's own
 -- padding) -- i.e. everything tileSize() must leave height for so the bank
 -- and grid themselves never need to scroll.
+--
+-- The hints row (three extra buttons, shown once the user taps "Hints") and
+-- the "N hints used" note (shown once the first hint is actually used) both
+-- render *below* the action row -- see render() -- but are only added to
+-- `content` conditionally, on self.hints_open/self.state.hints_used. Both
+-- are reserved here unconditionally regardless of current state: tileSize()
+-- runs fresh on every render(), so sizing the budget off only the *current*
+-- state would shrink the bank/grid tiles the instant hints_open flips on,
+-- and would still overflow the screen on any puzzle tall enough that the
+-- unconditional part alone already used up all the spare height (the
+-- original bug this fixes -- reproduced on puzzle 2025-11-16, where opening
+-- Hints pushed the hints row 31px past the bottom of the screen).
 function PuzzleScreen:chromeHeight()
   local titlebar_h = TitleBar:new{
     width = Screen:getWidth(),
@@ -208,12 +220,19 @@ function PuzzleScreen:chromeHeight()
     show_parent = self,
   }:getHeight()
   local action_row_h = self:buildActionRow():getSize().h
+  local hints_row_h = self:buildHintsRow():getSize().h
+  local hints_used_h = TextWidget:new{
+    text = _("1 hint used"),
+    face = Font:getFace("xx_smallinfofont"),
+  }:getSize().h
   return 2 * Size.padding.default -- the FrameContainer's own top+bottom padding
     + titlebar_h
     + Size.padding.default -- span before the bank
     + Size.padding.large -- span before the grid
     + ACTION_ROW_GAP -- span before the action row
     + action_row_h
+    + Size.padding.default + hints_row_h -- span + hints row, once opened
+    + Size.padding.default + hints_used_h -- span + hints-used note, once used
 end
 
 -- The bank's tallest column, by *total* letter count -- fixed for the whole
