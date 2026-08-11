@@ -77,7 +77,9 @@ KOReader's gesture manager.
 | `progress.lua` | Save/resume bookkeeping, scoped to one volume's archive and settings namespace. |
 | `gamescreen.lua` | The live grid screen and the finished-puzzle story screen. |
 | `volumelist.lua` | The volume picker shown when you open the plugin. |
-| `puzzlelist.lua` | The puzzle-picker list shown after choosing a volume. |
+| `puzzlegroups.lua` | Splits a volume's archive into Chapter (Volume 1) or Week (Volume 2) groups, without reordering it. |
+| `grouplist.lua` | The Chapter/Week picker shown after choosing a volume. |
+| `puzzlelist.lua` | The puzzle-picker list shown after choosing a group. |
 | `main.lua` / `_meta.lua` | KOReader plugin registration. |
 
 ## Development

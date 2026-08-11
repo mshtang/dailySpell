@@ -79,6 +79,16 @@ function M:is_solved(id)
   return saved ~= nil and saved.solved == true
 end
 
+-- How many of `items` (puzzle entries, e.g. a group's or a whole archive's)
+-- are solved -- shared by grouplist.lua and volumelist.lua's row summaries.
+function M:count_solved(items)
+  local solved = 0
+  for _, p in ipairs(items) do
+    if self:is_solved(p.id) then solved = solved + 1 end
+  end
+  return solved
+end
+
 function M:hints_used(id)
   local sessions = self.store:readSetting(self:key("sessions"), {})
   local saved = sessions[id]

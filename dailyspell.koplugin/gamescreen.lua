@@ -226,7 +226,8 @@ end
 function PuzzleScreen:titleText()
   local p = self.puzzle_data
   local label = chapter_label(p)
-  local title = label and (label .. "   (" .. p.date .. ")") or p.date
+  local day = _("Day ") .. self.progress.archive.index_of(self.puzzle_id)
+  local title = label and (label .. "   (" .. day .. ")") or day
   local hints_used = self.state.hints_used
   if hints_used and hints_used > 0 then
     local hints_text = hints_used == 1 and _("1 hint used") or (hints_used .. _(" hints used"))
