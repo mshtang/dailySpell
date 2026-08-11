@@ -7,8 +7,8 @@ local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
 
-local Progress = require("progress")
-local puzzlelist = require("puzzlelist")
+local volumes = require("volumes")
+local volumelist = require("volumelist")
 local screens = require("gamescreen")
 
 local DailySpell = WidgetContainer:extend{
@@ -27,7 +27,7 @@ end
 
 function DailySpell:init()
     self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/dailyspell.lua")
-    self.progress = Progress.new(self.settings)
+    self.volumes = volumes.build(self.settings)
 
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
@@ -74,7 +74,7 @@ function DailySpell:onDailySpellOpen()
 end
 
 function DailySpell:openGame()
-    puzzlelist.show(self.progress)
+    volumelist.show(self.volumes)
 end
 
 return DailySpell

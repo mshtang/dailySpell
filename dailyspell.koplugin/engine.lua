@@ -49,7 +49,16 @@ function M.normalize_quote(quote, allow_punctuation)
   -- KOReader/e-reader-specific accommodation for devices where cfont doesn't
   -- render them reliably.
   s = s:gsub(LDQUO, '<'):gsub(RDQUO, '>')
-  s = s:gsub(MDASH, " " .. MDASH .. " ")
+  -- Collapsed to plain ASCII " - ", same as NDASH just below, rather than
+  -- kept as a real em dash: build_grid() below walks `normalized` one BYTE
+  -- at a time (Lua strings are byte arrays, not codepoint arrays), so any
+  -- multi-byte UTF-8 sequence that reaches it gets shredded into several
+  -- separate single-byte "letters" -- each an invalid UTF-8 fragment on its
+  -- own, which renders as tofu no matter how complete the font's own coverage
+  -- of the real codepoint is. Every other branch above already reduces its
+  -- input to single-byte ASCII for exactly this reason; this one used to be
+  -- the sole exception.
+  s = s:gsub(MDASH, " - ")
   s = s:gsub(NDASH, " - ")
   s = s:upper()
   if not allow_punctuation then

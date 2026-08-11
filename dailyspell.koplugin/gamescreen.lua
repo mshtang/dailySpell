@@ -34,9 +34,23 @@ local _ = require("gettext")
 local Screen = Device.screen
 
 local engine = require("engine")
-local puzzles = require("puzzles")
 
 local openPuzzle -- forward declaration; defined near the bottom of this file
+
+-- Every puzzle belongs to at most one of: a numbered chapter (Volume 1), an
+-- "Act" (Volume 2, which has no per-day title beyond the act number), or a
+-- weekly bonus (no chapter/act at all). Shared by PuzzleScreen:titleText()
+-- and StoryScreen:init(), which each wrap this in their own surrounding text.
+local function chapter_label(p)
+  if p.chapter_title then
+    return _("Ch. ") .. p.chapter_num .. ": " .. p.chapter_title
+  elseif p.act_num then
+    return _("Act ") .. p.act_num
+  elseif p.is_bonus then
+    return p.bonus_title
+  end
+  return nil
+end
 
 -- Extra breathing room between the grid and the action-button row (kept
 -- larger than the other inter-section spans so the buttons read as clearly
@@ -211,9 +225,8 @@ end
 -- vertical space -- unlike the row it replaces.
 function PuzzleScreen:titleText()
   local p = self.puzzle_data
-  local title = p.chapter_title
-    and (_("Ch. ") .. p.chapter_num .. ": " .. p.chapter_title .. "   (" .. p.date .. ")")
-    or p.date
+  local label = chapter_label(p)
+  local title = label and (label .. "   (" .. p.date .. ")") or p.date
   local hints_used = self.state.hints_used
   if hints_used and hints_used > 0 then
     local hints_text = hints_used == 1 and _("1 hint used") or (hints_used .. _(" hints used"))
@@ -704,9 +717,8 @@ function StoryScreen:init()
   self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
 
   local p = self.puzzle_data
-  local title = p.chapter_title
-    and (_("Solved! Ch. ") .. p.chapter_num .. ": " .. p.chapter_title)
-    or _("Solved!")
+  local label = chapter_label(p)
+  local title = label and (_("Solved! ") .. label) or _("Solved!")
 
   local body_parts = {}
   if p.text then table.insert(body_parts, p.text) end
@@ -735,6 +747,11 @@ function StoryScreen:init()
     face = Font:getFace("cfont", 20),
     width = Screen:getWidth() - Size.padding.default * 2,
     height = text_h,
+    -- Required by ScrollTextWidget:updateScrollBar() (crashes indexing a nil
+    -- `self.dialog` otherwise, e.g. on a tap-to-scroll gesture) -- every core
+    -- caller (textviewer.lua, infomessage.lua, dictquicklookup.lua) passes
+    -- its own containing widget the same way.
+    dialog = self,
   }
 
   -- ScrollTextWidget doesn't wire a hold gesture to anything by default.
@@ -760,7 +777,7 @@ function StoryScreen:init()
     return self.text_widget:onHoldReleaseText(lookupWord, ges)
   end
 
-  local next_data = puzzles.next(self.puzzle_id)
+  local next_data = self.progress.archive.next(self.puzzle_id)
   local button_row = HorizontalGroup:new{}
   if next_data then
     table.insert(button_row, Button:new{
@@ -771,7 +788,7 @@ function StoryScreen:init()
     table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
   else
     table.insert(button_row, TextWidget:new{
-      text = _("That's the last puzzle in Volume 1!"),
+      text = self.progress.last_puzzle_message or _("That's the last puzzle!"),
       face = Font:getFace("smallinfofont"),
     })
     table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
