@@ -88,16 +88,47 @@ end
 -- Lazy singleton: a lookup carries no per-puzzle state, so one instance can
 -- serve both screens for the whole plugin lifetime. Mirrors how FileManager
 -- itself runs ReaderDictionary without a document (filemanager.lua's own
--- `ReaderDictionary:new{ ui = self }") -- every self.ui.X access in
--- readerdictionary.lua/dictquicklookup.lua is nil-guarded except
--- ReaderDictionary:init()'s unconditional self.ui.menu:registerToMainMenu(),
--- hence the no-op menu stub below.
+-- `ReaderDictionary:new{ ui = self }`) -- but FileManager's "ui" is a real
+-- InputContainer that broadcasts events to a whole tree of registered
+-- modules (registerModule() both sets self[name] AND appends to the widget
+-- array); our stub only ever has one module (the dictionary itself), so
+-- ui_stub:handleEvent() re-implements just enough of EventListener's own
+-- one-line dispatch (self[event.handler](self, ...)) to route events back
+-- to it. This is NOT optional/defensive: ReaderDictionary:stardictLookup()
+-- unconditionally fires self.ui:handleEvent(Event:new("WordLookedUp", ...))
+-- on every lookup (not nil-guarded like most other self.ui.* accesses in
+-- readerdictionary.lua/dictquicklookup.lua), and DictQuickLookup's own
+-- prev/next-result and re-search buttons round-trip through
+-- self.ui:handleEvent(Event:new("LookupWord", ...)) rather than calling the
+-- dictionary module directly. Without this, every lookup -- including the
+-- hold-word path in the story screen, which shares this same singleton --
+-- throws inside Trapper:wrap's xpcall, which only logger.warn()s the error
+-- and returns false: no crash dialog, no result window, just silence.
 local dictionary
 local function getDictionary()
   if not dictionary then
     local ui_stub = { menu = { registerToMainMenu = function() end } }
+    function ui_stub:handleEvent(event)
+      local target = self.dictionary
+      if target and target[event.handler] then
+        return target[event.handler](target, unpack(event.args, 1, event.args.n))
+      end
+    end
     dictionary = ReaderDictionary:new{ ui = ui_stub }
     ui_stub.dictionary = dictionary
+
+    -- The stock default_layout's second row is {"wikipedia", "search",
+    -- "close"}. Unlike "highlight" (enabled = not self:isDocless() and
+    -- self.highlight ~= nil) and "search" (canSearch() returns false when
+    -- isDocless()), the "wikipedia" button has no such guard -- tapping it
+    -- unconditionally calls self.ui.wikipedia:getWikiLanguages(), and we
+    -- deliberately have no wikipedia module (full Wikipedia article
+    -- browsing is out of scope for a word puzzle). Drop it rather than
+    -- leave a live crash button in the popup.
+    dictionary.default_layout = {
+      { "prev_dict", "highlight", "next_dict" },
+      { "search", "close" },
+    }
   end
   return dictionary
 end

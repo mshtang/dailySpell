@@ -458,15 +458,77 @@ still exercising every line of *our* code (button wiring, gesture wiring,
 word resolution, punctuation trimming) through the real widget tree. No
 existing test needed changing. 32/32 tests passing.
 
+### Session 8 — dictionary lookup was actually silently broken end to end
+
+**Real-device report: the "Search dictionary" button did nothing, and
+hold-word in the story screen did nothing either.** Session 7's dictionary
+feature had never been exercised for real — its own tests
+(`stub(ReaderDictionary, "onShowDictionaryLookup"/"onLookupWord")`) only
+proved *our* button/gesture wiring called those methods, never that a
+lookup actually completed. That was the blind spot.
+
+**Root cause: `ReaderDictionary:stardictLookup()` (koreader core) does
+`self.ui:handleEvent(Event:new("WordLookedUp", ...))` unconditionally** —
+unlike almost every other `self.ui.*` access in
+`readerdictionary.lua`/`dictquicklookup.lua`, this one is *not*
+nil-guarded. `gamescreen.lua`'s docless `ui_stub` was a plain
+`{ menu = {...} }` table with no `handleEvent` method at all, so this threw
+on *every* lookup. The error happened inside `Trapper:wrap()`'s
+`xpcall` (`onLookupWord` runs `stardictLookup` through `Trapper:wrap`),
+which only `logger.warn()`s a caught error and returns — no crash dialog,
+nothing on screen. Both reported symptoms (manual search, hold-word) share
+this exact same code path (`onLookupWord` → `stardictLookup`), so one root
+cause explains both.
+
+**Confirmed feasible, and fixed, without patching koreader core.** Real
+`ui` objects (`FileManager`/`ReaderUI`) are `InputContainer`s that
+broadcast events to a tree of `registerModule()`-registered children;
+`WidgetContainer:handleEvent` → `propagateEvent` → each child's own
+`EventListener:handleEvent`, which is just `self[event.handler](self,
+unpack(event.args, 1, event.args.n))`. Our stub only ever has one such
+"module" (the dictionary singleton itself), so `ui_stub:handleEvent()` now
+reimplements that same one-liner directly against it. This isn't just for
+the `WordLookedUp` event (which nothing needs to actually handle in our
+docless setup, so it silently no-ops now instead of throwing) — it's load
+-bearing for `DictQuickLookup`'s own prev/next-result and re-search
+buttons, which round-trip through `self.ui:handleEvent(Event:new(
+"LookupWord", ...))` rather than calling the dictionary module directly.
+
+**Second, latent bug this exposed: the stock button layout's "Wikipedia"
+button has no docless guard.** Unlike "Highlight" (`enabled = not
+self:isDocless() and self.highlight ~= nil`) and "Search" (`canSearch()`
+returns false when docless), "Wikipedia" unconditionally calls
+`self.ui.wikipedia:getWikiLanguages()` on tap. We deliberately have no
+`wikipedia` module (full Wikipedia article browsing is out of scope for a
+word puzzle), so tapping it would have hit the exact same class of bug.
+Fixed by overriding `dictionary.default_layout` after construction to drop
+"wikipedia" from the button pool — `DictQuickLookup:buildButtonLayout()`
+reads this straight off `self.ui.dictionary.default_layout`, a field we
+own, so no koreader-core change was needed here either.
+
+**Testing gotcha / lesson for future dictionary-adjacent work:** stubbing
+`ReaderDictionary`'s own methods (as session 7 did) proves wiring, not
+correctness — it never runs the code that actually broke. Added two new,
+deliberately *unstubbed* end-to-end tests (real manual lookup, real
+hold-word lookup) that let the full pipeline run and assert a real
+`DictQuickLookup` window lands on top of the stack. Verified these two
+specifically fail against the pre-fix code (reproducing the user's exact
+symptom) and pass with the fix, without needing real StarDict dictionary
+files or a working `sdcv` binary present — `ReaderDictionary:rawSdcv()`'s
+own empty-dict-dir early exit produces a normal "No dictionaries
+installed" result, which still flows all the way to a real `showDict()`/
+`DictQuickLookup` window. 34/34 tests passing (32 prior + 2 new).
+
 ### Current status
 
 - Puzzle list, Reset-from-story, forced-landscape, debug-mode, the
   pause-on-solve "View story" step, the wrap-arrow glyph/centering fix,
   correct punctuation-preserving grids (with the matching bank-sort and
   tile-sizing fixes), and dictionary lookup (manual-dialog button in the
-  grid, hold-word in the story screen) are all implemented and covered by
-  the automated suite (32/32 passing), plus the real-device-resolution
-  calculation from session 2.
+  grid, hold-word in the story screen — now actually working end to end,
+  not just wired up) are all implemented and covered by the automated
+  suite (34/34 passing), plus the real-device-resolution calculation from
+  session 2.
 - **Not yet confirmed hands-on a real device by the user** for the list,
   landscape, pause-on-solve, wrap-arrow, or dictionary-lookup features
   specifically (the earlier freeze fix *was* confirmed hands-on; these
