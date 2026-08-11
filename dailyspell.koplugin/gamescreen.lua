@@ -214,7 +214,13 @@ function PuzzleScreen:init()
     self.state, self.puzzle_data = self.progress:load_game(self.puzzle_id)
   end
 
-  self:render()
+  -- Flashing full refresh on first load only: whatever was on screen before
+  -- (puzzle list, a different puzzle) can leave e-ink ghosting behind, and
+  -- "full" is the refresh type whose flashing waveform actually clears that.
+  -- Every later render() from this same screen (afterAction, hints toggle)
+  -- stays a plain "ui" refresh -- flashing on every tap would be both slow
+  -- and distracting.
+  self:render(true)
 end
 
 -- Folds the "N hints used" note into the title string itself rather than
@@ -533,7 +539,9 @@ function PuzzleScreen:buildHintsRow()
   }
 end
 
-function PuzzleScreen:render()
+-- force_full_refresh (optional): use a flashing "full" e-ink refresh for
+-- this paint instead of the usual "ui" one -- see the call from init().
+function PuzzleScreen:render(force_full_refresh)
   local tile_size = self:tileSize()
 
   local titlebar = self:buildTitleBar(function() self:onClose() end)
@@ -563,7 +571,7 @@ function PuzzleScreen:render()
     content,
   }
 
-  UIManager:setDirty(self, "ui")
+  UIManager:setDirty(self, force_full_refresh and "full" or "ui")
 end
 
 function PuzzleScreen:flash(text)
