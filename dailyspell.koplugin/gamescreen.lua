@@ -7,6 +7,7 @@ decoration -- KOReader's own default look, nothing added on top of it.
 ]]
 
 local Blitbuffer = require("ffi/blitbuffer")
+local BottomContainer = require("ui/widget/container/bottomcontainer")
 local Button = require("ui/widget/button")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Device = require("device")
@@ -26,7 +27,6 @@ local TitleBar = require("ui/widget/titlebar")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
-local Widget = require("ui/widget/widget")
 local _ = require("gettext")
 
 local Screen = Device.screen
@@ -158,6 +158,20 @@ function PuzzleScreen:chromeHeight()
     + action_row_h
 end
 
+-- The bank's tallest column, by *total* letter count -- fixed for the whole
+-- session (letters only ever get marked used, a column's own letter count
+-- never changes) -- used both to size tiles (tileSize()) and to reserve a
+-- constant-height slot for the whole bank block (buildBankWidget()) so
+-- neither jumps around as letters get placed.
+function PuzzleScreen:maxBankRows()
+  local grid = self.state.puzzle
+  local max_rows = 1 -- at least the sizing-anchor row (see buildBankWidget)
+  for c = 1, engine.num_cols(grid) do
+    if #grid.letters[c] > max_rows then max_rows = #grid.letters[c] end
+  end
+  return max_rows
+end
+
 -- Bank and grid must both fit on screen without scrolling, at whatever size
 -- lets their tiles be as large (and thus as easy to tap) as possible: shrink
 -- to fit the tighter of the two dimensions, never grow past what's needed to
@@ -166,15 +180,7 @@ function PuzzleScreen:tileSize()
   local grid = self.state.puzzle
   local cols = self.puzzle_data.columns
   local rows = engine.num_rows(grid)
-
-  -- The bank's tallest column is fixed for the whole session (letters only
-  -- ever get marked used, the column's own letter count never changes), so
-  -- sizing against it keeps tile_size stable across a play session instead
-  -- of jumping around as letters get placed.
-  local max_bank_rows = 1 -- at least the sizing-anchor row (see buildBankWidget)
-  for c = 1, engine.num_cols(grid) do
-    if #grid.letters[c] > max_bank_rows then max_bank_rows = #grid.letters[c] end
-  end
+  local max_bank_rows = self:maxBankRows()
 
   -- Width: `cols` tiles, plus a wrap-arrow margin (~0.4 tile) on each side.
   local avail_w = Screen:getWidth() - Size.margin.default * 2
@@ -285,40 +291,51 @@ function PuzzleScreen:buildGridWidget(tile_size)
   return rows_group
 end
 
--- Invisible placeholder for a used bank letter: keeps its column exactly as
--- tall as its *total* letter count for the whole session (instead of
--- shrinking as letters get used), so columns never drift out of vertical
--- sync with each other and the grid below never shifts position mid-play.
-function PuzzleScreen:buildUsedLetterSlot(tile_size)
-  return Widget:new{ dimen = Geom:new{ w = tile_size, h = tile_size } }
-end
-
 function PuzzleScreen:buildBankWidget(tile_size)
   local grid = self.state.puzzle
   local margin_w = self:marginWidth(tile_size)
-  -- Bottom-aligned: columns hang from the row nearest the grid, so a column
-  -- with fewer letters than the tallest one leaves its gap up near the
-  -- title bar instead of down near the grid.
+  -- Within a column, used letters are skipped and the rest compact toward
+  -- the bottom row (un-using one later restores it to its original slot,
+  -- pushing the compacted ones back up) -- mirrors the site's own bank
+  -- behavior. Across columns, align = "bottom" means a column with fewer
+  -- *currently unused* letters than the tallest one leaves its gap at its
+  -- own top, so every column's lowest visible letter shares one baseline.
   local hgroup = HorizontalGroup:new{ align = "bottom" }
   -- Matches the grid rows' left-margin slot so bank and grid columns line up.
   table.insert(hgroup, self:buildMarginSlot("", margin_w, tile_size))
   for c = 1, engine.num_cols(grid) do
     local vgroup = VerticalGroup:new{ align = "left" }
-    -- Sizing anchor: a column with zero letters (ever) must still claim a
-    -- full tile_size-wide slot, or it collapses and every column after it
-    -- drifts out of alignment with the grid above.
+    -- Sizing anchor: a column with zero (or fewer) unused letters must still
+    -- claim a full tile_size-wide slot, or it collapses and every column
+    -- after it drifts out of alignment with the grid above.
     table.insert(vgroup, HorizontalSpan:new{ width = tile_size })
     for _, letter in ipairs(grid.letters[c]) do
-      if letter.used then
-        table.insert(vgroup, self:buildUsedLetterSlot(tile_size))
-      else
+      if not letter.used then
         table.insert(vgroup, self:buildLetterWidget(letter, tile_size))
       end
     end
     table.insert(hgroup, vgroup)
   end
   table.insert(hgroup, self:buildMarginSlot("", margin_w, tile_size))
-  return hgroup
+
+  -- Reserve a constant-height slot -- the tallest column's *total* letter
+  -- count, not however many remain unused -- so the whole bank block (and
+  -- thus the grid below it) never shifts position as the session
+  -- progresses; the actual (shrinking) hgroup bottom-anchors within it.
+  --
+  -- The slot must be sized off a *real* letter tile's rendered height, not
+  -- the nominal tile_size: a Button pre-compensates its width for its own
+  -- border+margin so that comes out exact (see buildSquareWidget's comment
+  -- on this), but does NOT do the same for height, so real tiles render
+  -- slightly taller than tile_size. Using the nominal value here made the
+  -- slot too short, so BottomContainer -- which bottom-anchors its child
+  -- and lets any excess poke out the *top* -- pushed the top rows up above
+  -- the title bar, worse the more rows the bank had.
+  local real_tile_h = self:buildLetterWidget({ value = "" }, tile_size):getSize().h
+  return BottomContainer:new{
+    dimen = Geom:new{ w = hgroup:getSize().w, h = self:maxBankRows() * real_tile_h },
+    hgroup,
+  }
 end
 
 -- Once solved (by self or by full reveal), the action row becomes a single
