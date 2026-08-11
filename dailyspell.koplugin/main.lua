@@ -26,11 +26,21 @@ function DailySpell:onDispatcherRegisterActions()
 end
 
 function DailySpell:init()
-    self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/dailyspell.lua")
-    self.volumes = volumes.build(self.settings)
-
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
+end
+
+-- Deferred out of init() (which runs on every book opened/closed, not just
+-- when the user actually taps "Daily Spell"): building self.volumes requires
+-- puzzledata.lua/puzzledata_tiobe.lua, ~300KB combined of every puzzle's
+-- quote/story text for both volumes, which would otherwise sit parsed in
+-- memory for the rest of the koreader session whether or not this plugin is
+-- ever opened.
+function DailySpell:ensureLoaded()
+    if not self.volumes then
+        self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/dailyspell.lua")
+        self.volumes = volumes.build(self.settings)
+    end
 end
 
 function DailySpell:addToMainMenu(menu_items)
@@ -74,6 +84,7 @@ function DailySpell:onDailySpellOpen()
 end
 
 function DailySpell:openGame()
+    self:ensureLoaded()
     volumelist.show(self.volumes)
 end
 

@@ -563,8 +563,7 @@ function PuzzleScreen:render()
     content,
   }
 
-  UIManager:setDirty(self, self._force_full and "full" or "ui")
-  self._force_full = false
+  UIManager:setDirty(self, "ui")
 end
 
 function PuzzleScreen:flash(text)
@@ -700,6 +699,15 @@ function PuzzleScreen:onClose()
   UIManager:close(self)
   if self.on_return then self.on_return() end
   return true
+end
+
+-- koreader fires FlushSettings on a widget right before UIManager:close()
+-- tears it down, and broadcasts it to every widget on the window stack
+-- (this one included, while it's showing) whenever the device suspends or
+-- powers off -- see progress.lua's flush() for why saving progress doesn't
+-- write to disk on its own.
+function PuzzleScreen:onFlushSettings()
+  self.progress:flush()
 end
 
 function PuzzleScreen:onCloseWidget()
@@ -846,6 +854,13 @@ function StoryScreen:onClose()
   UIManager:close(self)
   if self.on_return then self.on_return() end
   return true
+end
+
+-- See PuzzleScreen:onFlushSettings() above -- same reasoning, since Reset
+-- (onResetPressed) and Next puzzle (onNextPuzzle) both mutate progress
+-- through this screen too.
+function StoryScreen:onFlushSettings()
+  self.progress:flush()
 end
 
 function StoryScreen:onCloseWidget()

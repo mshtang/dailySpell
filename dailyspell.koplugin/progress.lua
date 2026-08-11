@@ -45,7 +45,6 @@ end
 
 function M:set_current_puzzle_id(id)
   self.store:saveSetting(self:key("current_puzzle_id"), id)
-  self.store:flush()
 end
 
 -- Returns a live engine state for `id`: resumed from a saved session if one
@@ -63,13 +62,25 @@ function M:save_game(id, state)
   local sessions = self.store:readSetting(self:key("sessions"), {})
   sessions[id] = engine.serialize_state(state)
   self.store:saveSetting(self:key("sessions"), sessions)
-  self.store:flush()
 end
 
 function M:clear_game(id)
   local sessions = self.store:readSetting(self:key("sessions"), {})
   sessions[id] = nil
   self.store:saveSetting(self:key("sessions"), sessions)
+end
+
+-- Writes every change made through this (or any other namespace's) Progress
+-- since the last flush to disk. Deliberately not called automatically by
+-- set_current_puzzle_id/save_game/clear_game above -- those run on every tap
+-- during play, and `store` is one settings file shared by every puzzle in
+-- every volume (see this file's header comment), so flushing on every
+-- keystroke would fsync the whole (multi-hundred-KB, ever-growing) file to
+-- disk on every letter placed. Callers instead flush at natural checkpoints
+-- -- see gamescreen.lua's onFlushSettings handlers, which koreader itself
+-- invokes when a puzzle screen closes and whenever the device suspends,
+-- matching how other koreader plugins persist their own settings.
+function M:flush()
   self.store:flush()
 end
 
