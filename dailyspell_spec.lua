@@ -1079,6 +1079,94 @@ describe("Daily Spell plugin", function()
             assert.are.equal(DictQuickLookup, getmetatable(top),
                 "a real held-word lookup should end in a DictQuickLookup result window, not silently do nothing")
         end)
+
+        -- The lookup working is only half of what holding a word in a book
+        -- does -- it also inverts the word while the popup is up, then puts it
+        -- back. TextBoxWidget can do that, but only if asked: with
+        -- highlight_text_selection left at its default false, it still
+        -- *resolves* the held word (highlight_start_idx gets set, so the
+        -- lookup fires and every test above passes) while forcing
+        -- highlight_rects = nil and turning redrawHighlight() into a no-op.
+        -- So the story text used to give no visual feedback at all, and these
+        -- three tests pin down the parts that silent failure mode touched.
+        local function hold_story_word(ss)
+            local scroll_text = find_widget(ss, function(w) return w.text_widget ~= nil end)
+            assert.is_not_nil(scroll_text, "expected the story ScrollTextWidget")
+            local tw = scroll_text.text_widget
+            -- A plain hold (no drag) a few px inside the top-left of the text,
+            -- i.e. on "HELLO".
+            local pos = { x = tw.dimen.x + 3, y = tw.dimen.y + 3 }
+            scroll_text:onHoldStartLookup(nil, { pos = pos })
+            scroll_text:onHoldReleaseLookup(nil, { pos = pos })
+            return tw
+        end
+
+        local function shown_story_screen()
+            local ss = screens.StoryScreen:new{
+                puzzle_id = puzzles.first().id,
+                puzzle_data = { text = "HELLO world" },
+                progress = make_progress(),
+            }
+            UIManager:show(ss)
+            UIManager:_repaint()
+            return ss
+        end
+
+        it("should highlight the held word in the story text, not just look it up", function()
+            local ss = shown_story_screen()
+            local scroll_text = find_widget(ss, function(w) return w.text_widget ~= nil end)
+            local tw = scroll_text.text_widget
+            local pos = { x = tw.dimen.x + 3, y = tw.dimen.y + 3 }
+
+            -- Hold START alone, before any release: that's when a book
+            -- highlights the word, so it's when this must too.
+            scroll_text:onHoldStartLookup(nil, { pos = pos })
+            UIManager:_repaint()
+
+            assert.is_not_nil(tw.highlight_rects,
+                "holding a story word should produce highlight rects to darken, not nil")
+            assert.is_true(#tw.highlight_rects > 0,
+                "holding a story word should darken at least one rect -- an empty list paints nothing")
+        end)
+
+        it("should un-highlight the held word once its lookup window closes", function()
+            local ss = shown_story_screen()
+            local tw = hold_story_word(ss)
+            UIManager:_repaint()
+            assert.is_not_nil(tw.highlight_rects, "the held word should be highlighted while its lookup is open")
+
+            local top = UIManager._window_stack[#UIManager._window_stack].widget
+            top:onClose()
+            UIManager:_repaint()
+
+            -- The clear is scheduled (DELAY_CLEAR_HIGHLIGHT_S), matching the
+            -- reader's brief lag, so run the pending action rather than
+            -- sleeping out the real delay.
+            local pending = tw.highlight_clear_and_redraw_action
+            assert.is_function(pending,
+                "closing the lookup should schedule the held word's un-highlight")
+            pending()
+            assert.is_nil(tw.highlight_rects,
+                "the held word should be un-highlighted once its lookup closes, not stay inverted forever")
+        end)
+
+        it("should cancel a pending un-highlight if the story screen closes first", function()
+            local ss = shown_story_screen()
+            local tw = hold_story_word(ss)
+            UIManager:_repaint()
+
+            local top = UIManager._window_stack[#UIManager._window_stack].widget
+            top:onClose() -- schedules the un-highlight
+            assert.is_function(tw.highlight_clear_and_redraw_action)
+
+            -- Close/Next puzzle/Reset are all one tap away while a lookup is
+            -- up, and TextBoxWidget:free() doesn't cancel this action itself --
+            -- left scheduled, it would fire against a freed widget and
+            -- re-render into a blitbuffer nothing will free again.
+            UIManager:close(ss)
+            assert.is_nil(tw.highlight_clear_and_redraw_action,
+                "closing the story screen should cancel a pending un-highlight, not leave it to fire against a freed widget")
+        end)
     end)
 
     it("should keep the letter bank's columns aligned with the grid even when a column has zero letters", function()

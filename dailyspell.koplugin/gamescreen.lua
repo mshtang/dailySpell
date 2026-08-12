@@ -160,8 +160,7 @@ local function getDictionary()
     -- browsing is out of scope for a word puzzle). Drop it rather than
     -- leave a live crash button in the popup.
     dictionary.default_layout = {
-      { "prev_dict", "highlight", "next_dict" },
-      { "search", "close" },
+      { "prev_dict", "next_dict" }
     }
   end
   return dictionary
@@ -169,10 +168,22 @@ end
 
 -- Strips leading/trailing punctuation a story-text word may carry (quotes,
 -- commas, em/en dashes) so e.g. holding on "story," looks up "story".
-local function lookupWord(word)
+--
+-- on_dict_close is handed straight through as ReaderDictionary's
+-- dict_close_callback (the 6th onLookupWord arg), used here to un-highlight
+-- the held word. It's safe to rely on for cleanup because readerdictionary.lua
+-- fires it on *every* way out of a lookup, not just the result popup closing:
+-- a cancelled lookup, "no dictionaries installed", and a dismissed no-results
+-- dialog all call it too -- so cleanup can't be stranded by a lookup that
+-- never opened a result window. Holding on bare punctuation is the one case
+-- that never reaches the dictionary at all, so it runs the callback itself.
+local function lookupWord(word, on_dict_close)
   local trimmed = word:gsub("^%A+", ""):gsub("%A+$", "")
-  if trimmed == "" then return end
-  getDictionary():onLookupWord(trimmed, true)
+  if trimmed == "" then
+    if on_dict_close then on_dict_close() end
+    return
+  end
+  getDictionary():onLookupWord(trimmed, true, nil, nil, nil, on_dict_close)
 end
 
 local PuzzleScreen = InputContainer:extend{
@@ -767,8 +778,17 @@ function StoryScreen:init()
     -- Required by ScrollTextWidget:updateScrollBar() (crashes indexing a nil
     -- `self.dialog` otherwise, e.g. on a tap-to-scroll gesture) -- every core
     -- caller (textviewer.lua, infomessage.lua, dictquicklookup.lua) passes
-    -- its own containing widget the same way.
+    -- its own containing widget the same way. Also what redrawHighlight()
+    -- below setDirty()s to repaint a highlight change.
     dialog = self,
+    -- Draws the held word inverted while its lookup is up, the way holding a
+    -- word in a book does. Opt-in and off by default in both ScrollTextWidget
+    -- and TextBoxWidget: without it, TextBoxWidget still *resolves* the held
+    -- word (so the lookup works either way) but forces highlight_rects = nil
+    -- and makes redrawHighlight() an early-return no-op, so nothing is ever
+    -- painted. Core's own text viewers (textviewer.lua, dictquicklookup.lua)
+    -- set it for exactly this.
+    highlight_text_selection = true,
   }
 
   -- ScrollTextWidget doesn't wire a hold gesture to anything by default.
@@ -787,11 +807,23 @@ function StoryScreen:init()
   scroll_text.ges_events.HoldReleaseLookup = {
     GestureRange:new{ ges = "hold_release", range = function() return scroll_text.dimen end },
   }
+  --
+  -- onHoldStartText highlights the word on its own (it calls updateHighlight/
+  -- redrawHighlight), but nothing in TextBoxWidget ever takes that highlight
+  -- back down -- onHoldReleaseText only clears the hold *position*, leaving
+  -- the highlight painted. So the lookup's close callback has to clear it,
+  -- which is how core does it too (dictquicklookup.lua passes its nested
+  -- lookups a dict_close_callback of `self:clearDictionaryHighlight()`, which
+  -- is this same scheduleClearHighlightAndRedraw call). Scheduled rather than
+  -- immediate on purpose: it's the same brief lag the reader has, so you can
+  -- see which word you'd looked up when you land back on the story text.
   function scroll_text:onHoldStartLookup(_, ges)
     return self.text_widget:onHoldStartText(nil, ges)
   end
   function scroll_text:onHoldReleaseLookup(_, ges)
-    return self.text_widget:onHoldReleaseText(lookupWord, ges)
+    return self.text_widget:onHoldReleaseText(function(word)
+      lookupWord(word, function() self.text_widget:scheduleClearHighlightAndRedraw() end)
+    end, ges)
   end
 
   local next_data = self.progress.archive.next(self.puzzle_id)
@@ -817,6 +849,9 @@ function StoryScreen:init()
   })
   table.insert(button_row, HorizontalSpan:new{ width = Size.span.horizontal_default })
   table.insert(button_row, Button:new{ text = _("Close"), padding_h = Size.padding.large, callback = function() self:onClose() end })
+
+  -- Kept for onCloseWidget() to cancel a pending highlight clear against it.
+  self.scroll_text = scroll_text
 
   local content = VerticalGroup:new{
     align = "left",
@@ -872,6 +907,13 @@ function StoryScreen:onFlushSettings()
 end
 
 function StoryScreen:onCloseWidget()
+  -- The un-highlight scheduled by onHoldReleaseLookup's close callback outlives
+  -- this screen if it's torn down first (Close/Next puzzle/Reset are all one
+  -- tap away while a lookup is up). TextBoxWidget:free() only unschedules its
+  -- image update, not this action, and firing it post-free re-renders into a
+  -- fresh blitbuffer that nothing will ever free again -- so cancel it here,
+  -- while the widget is still whole. Cheap and a no-op if none is pending.
+  self.scroll_text.text_widget:unscheduleClearHighlightAndRedraw()
   restoreRotationFor(self)
   UIManager:setDirty(nil, "full")
 end
